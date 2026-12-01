@@ -156,6 +156,10 @@ func (s *server) authalice(next http.Handler) http.Handler {
 		if token == "" {
 			token = strings.Join(r.URL.Query()["token"], "")
 		}
+		if token == "" {
+			s.Respond(w, r, http.StatusUnauthorized, errors.New("unauthorized"))
+			return
+		}
 
 		myuserinfo, found := userinfocache.Get(token)
 		if !found {
@@ -6107,6 +6111,16 @@ func (s *server) AddUser() http.HandlerFunc {
 			}
 		}
 
+		user.Token = strings.TrimSpace(user.Token)
+		if user.Token == "" {
+			s.respondWithJSON(w, http.StatusBadRequest, map[string]interface{}{
+				"code":    http.StatusBadRequest,
+				"error":   "token is required",
+				"success": false,
+			})
+			return
+		}
+
 		log.Debug().Bool("proxy_config_provided", user.ProxyConfig != nil).Bool("s3_config_provided", user.S3Config != nil).Msg("Received user configuration")
 
 		// Set defaults only if nil
@@ -6309,9 +6323,17 @@ func (s *server) EditUser() http.HandlerFunc {
 
 		log.Debug().Bool("proxy_config_provided", user.ProxyConfig != nil).Bool("s3_config_provided", user.S3Config != nil).Msg("Received user configuration")
 
-		// Check if user exists
-		var count int
-		if err := s.db.Get(&count, "SELECT COUNT(*) FROM users WHERE id = $1", userID); err != nil {
+		// Check if user exists and capture the current token before any update
+		var previousToken sql.NullString
+		if err := s.db.Get(&previousToken, "SELECT token FROM users WHERE id = $1", userID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				s.respondWithJSON(w, http.StatusNotFound, map[string]interface{}{
+					"code":    http.StatusNotFound,
+					"error":   "user not found",
+					"success": false,
+				})
+				return
+			}
 			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
 				"code":    http.StatusInternalServerError,
 				"error":   "database error",
@@ -6319,13 +6341,34 @@ func (s *server) EditUser() http.HandlerFunc {
 			})
 			return
 		}
-		if count == 0 {
-			s.respondWithJSON(w, http.StatusNotFound, map[string]interface{}{
-				"code":    http.StatusNotFound,
-				"error":   "user not found",
-				"success": false,
-			})
-			return
+
+		if user.Token != "" {
+			user.Token = strings.TrimSpace(user.Token)
+			if user.Token == "" {
+				s.respondWithJSON(w, http.StatusBadRequest, map[string]interface{}{
+					"code":    http.StatusBadRequest,
+					"error":   "token cannot be empty",
+					"success": false,
+				})
+				return
+			}
+			var tokenCount int
+			if err := s.db.Get(&tokenCount, "SELECT COUNT(*) FROM users WHERE token = $1 AND id != $2", user.Token, userID); err != nil {
+				s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
+					"code":    http.StatusInternalServerError,
+					"error":   "database error",
+					"success": false,
+				})
+				return
+			}
+			if tokenCount > 0 {
+				s.respondWithJSON(w, http.StatusConflict, map[string]interface{}{
+					"code":    http.StatusConflict,
+					"error":   "user with this token already exists",
+					"success": false,
+				})
+				return
+			}
 		}
 
 		// Validate events if provided
@@ -6466,27 +6509,21 @@ func (s *server) EditUser() http.HandlerFunc {
 			}
 		}
 
-		// Update userinfo cache for any modified fields
-		// First, get the current user token to find the cache entry
-		var currentToken string
-		err := s.db.Get(&currentToken, "SELECT token FROM users WHERE id = $1", userID)
-		if err != nil {
-			log.Error().Err(err).Str("userID", userID).Msg("Failed to get user token for cache update")
-		} else {
-			// Get current cached userinfo if it exists
-			if cachedUserInfo, found := userinfocache.Get(currentToken); found {
+		// Update userinfo cache for any modified fields using the pre-update token
+		if oldToken := previousToken.String; oldToken != "" {
+			if cachedUserInfo, found := userinfocache.Get(oldToken); found {
 				updatedUserInfo := cachedUserInfo.(Values)
+				cacheKey := oldToken
 
 				// Update cache fields that were modified
 				if user.Name != "" {
 					updatedUserInfo = updateUserInfo(updatedUserInfo, "Name", user.Name).(Values)
 				}
-				if user.Token != "" {
-					// If token changed, we need to update the cache key
+				if user.Token != "" && user.Token != oldToken {
+					// If token changed, remove the old cache entry and re-key under the new token
 					updatedUserInfo = updateUserInfo(updatedUserInfo, "Token", user.Token).(Values)
-					// Remove old cache entry and add new one with new token
-					userinfocache.Delete(currentToken)
-					currentToken = user.Token
+					userinfocache.Delete(oldToken)
+					cacheKey = user.Token
 				}
 				if user.Webhook != "" {
 					updatedUserInfo = updateUserInfo(updatedUserInfo, "Webhook", user.Webhook).(Values)
@@ -6506,7 +6543,7 @@ func (s *server) EditUser() http.HandlerFunc {
 				}
 
 				// Update the cache
-				userinfocache.Set(currentToken, updatedUserInfo, cache.NoExpiration)
+				userinfocache.Set(cacheKey, updatedUserInfo, cache.NoExpiration)
 				log.Info().Str("userID", userID).Msg("User info cache updated after edit")
 			}
 		}
@@ -6526,6 +6563,17 @@ func (s *server) DeleteUser() http.HandlerFunc {
 		// Get the user ID from the request URL
 		vars := mux.Vars(r)
 		userID := vars["id"]
+
+		// Look up the user's token before deletion so we can evict userinfocache.
+		var token sql.NullString
+		if err := s.db.Get(&token, "SELECT token FROM users WHERE id=$1", userID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
+				"code":    http.StatusInternalServerError,
+				"error":   "database error",
+				"success": false,
+			})
+			return
+		}
 
 		// Delete the user from the database
 		result, err := s.db.Exec("DELETE FROM users WHERE id=$1", userID)
@@ -6556,6 +6604,9 @@ func (s *server) DeleteUser() http.HandlerFunc {
 				"details": fmt.Sprintf("No user found with ID: %s", userID),
 			})
 			return
+		}
+		if token.Valid && token.String != "" {
+			userinfocache.Delete(token.String)
 		}
 		s.respondWithJSON(w, http.StatusOK, map[string]interface{}{
 			"code":    http.StatusOK,
