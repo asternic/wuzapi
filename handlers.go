@@ -3242,6 +3242,15 @@ func (s *server) SendEditMessage() http.HandlerFunc {
 	}
 }
 
+var sendPeerMessageWithRecovery = sendMessageWithRecovery
+
+func ownPrimaryJID(client *whatsmeow.Client) (types.JID, error) {
+	if client == nil || client.Store == nil || client.Store.ID == nil || client.Store.ID.IsEmpty() {
+		return types.EmptyJID, errors.New("not logged in")
+	}
+	return client.Store.ID.ToNonAD(), nil
+}
+
 // Request History Sync
 func (s *server) RequestHistorySync() http.HandlerFunc {
 
@@ -3252,8 +3261,14 @@ func (s *server) RequestHistorySync() http.HandlerFunc {
 
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
+			return
+		}
+		ownJID, err := ownPrimaryJID(client)
+		if err != nil {
+			s.Respond(w, r, http.StatusInternalServerError, err)
 			return
 		}
 
@@ -3268,10 +3283,15 @@ func (s *server) RequestHistorySync() http.HandlerFunc {
 			}
 		}
 
-		// Get or create MessageInfo from cache or query parameters
+		// Copy cached MessageInfo so query overrides never mutate shared cache state
 		var info *types.MessageInfo
 		if cachedInfo, found := lastMessageCache.Get(txtid); found {
-			info = cachedInfo.(*types.MessageInfo)
+			if existing, ok := cachedInfo.(*types.MessageInfo); ok && existing != nil {
+				copied := *existing
+				info = &copied
+			} else {
+				info = &types.MessageInfo{}
+			}
 		} else {
 			info = &types.MessageInfo{}
 		}
@@ -3299,16 +3319,15 @@ func (s *server) RequestHistorySync() http.HandlerFunc {
 			}
 		}
 
-		historyMsg := clientManager.GetWhatsmeowClient(txtid).BuildHistorySyncRequest(info, count)
+		historyMsg := client.BuildHistorySyncRequest(info, count)
 		if historyMsg == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("Failed to build history sync request."))
 			return
 		}
 
-		targetJID := types.JID{Server: "s.whatsapp.net", User: "status"}
 		log.Debug().
 			Str("userID", txtid).
-			Str("target", targetJID.String()).
+			Str("target", ownJID.String()).
 			Int("count", count).
 			Str("chat_jid", info.Chat.String()).
 			Str("oldest_msg_id", string(info.ID)).
@@ -3316,12 +3335,12 @@ func (s *server) RequestHistorySync() http.HandlerFunc {
 			Time("oldest_msg_timestamp", info.Timestamp).
 			Msg("Preparing to send history sync request")
 
-		resp, err = sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid), context.Background(), clientManager.GetMyClient(txtid).WAClient.Store.ID.ToNonAD(), historyMsg, whatsmeow.SendRequestExtra{Peer: true})
+		resp, err = sendPeerMessageWithRecovery(txtid, client, context.Background(), ownJID, historyMsg, whatsmeow.SendRequestExtra{Peer: true})
 		if err != nil {
 			log.Error().
 				Str("userID", txtid).
 				Err(err).
-				Interface("target_jid", targetJID).
+				Str("target_jid", ownJID.String()).
 				Interface("history_msg", historyMsg).
 				Msg("Failed to send history sync request")
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("Failed to request history sync."))
@@ -7883,13 +7902,18 @@ func (s *server) RequestUnavailableMessage() http.HandlerFunc {
 		}
 
 		// Build the unavailable message request
+		ownJID, err := ownPrimaryJID(client)
+		if err != nil {
+			s.Respond(w, r, http.StatusInternalServerError, err)
+			return
+		}
 		unavailableMessage := client.BuildUnavailableMessageRequest(chatJID, senderJID, t.ID)
 
-		// Send the request with Peer: true as required by the documentation
+		// Send the peer request to our own primary device as required by whatsmeow's SendPeerMessage
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		resp, err := sendMessageWithRecovery(txtid, client, ctx, chatJID, unavailableMessage, whatsmeow.SendRequestExtra{Peer: true})
+		resp, err := sendPeerMessageWithRecovery(txtid, client, ctx, ownJID, unavailableMessage, whatsmeow.SendRequestExtra{Peer: true})
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("failed to send unavailable message request: %s", err)))
 			return
