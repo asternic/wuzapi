@@ -619,6 +619,8 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		// Explicit disconnects and logouts update connected separately.
 		if err := s.clearSessionQRCode(userID); err != nil {
 			log.Error().Err(err).Msg("failed to clear QR code on session shutdown")
+		} else {
+			updateCachedQRCode(token, "")
 		}
 	}()
 
@@ -716,8 +718,6 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 				return
 			}
 
-			myuserinfo, found := userinfocache.Get(token)
-
 			for {
 				evt, ok := receiveSessionQR(ctx, qrChan)
 				if !ok {
@@ -740,12 +740,8 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					_, err := s.db.Exec(sqlStmt, base64qrcode, userID)
 					if err != nil {
 						log.Error().Err(err).Msg(sqlStmt)
-					} else {
-						if found {
-							v := updateUserInfo(myuserinfo, "Qrcode", base64qrcode)
-							userinfocache.Set(token, v, cache.NoExpiration)
-							log.Info().Msg("update cache userinfo with qr code")
-						}
+					} else if updateCachedQRCode(token, base64qrcode) {
+						log.Info().Msg("update cache userinfo with qr code")
 					}
 
 					//send QR code with webhook
@@ -769,10 +765,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					if err != nil {
 						log.Error().Err(err).Msg(sqlStmt)
 					} else {
-						if found {
-							v := updateUserInfo(myuserinfo, "Qrcode", "")
-							userinfocache.Set(token, v, cache.NoExpiration)
-						}
+						updateCachedQRCode(token, "")
 					}
 					log.Warn().Msg("QR timeout killing channel")
 					signalKill(userID)
@@ -784,10 +777,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					if err != nil {
 						log.Error().Err(err).Msg(sqlStmt)
 					} else {
-						if found {
-							v := updateUserInfo(myuserinfo, "Qrcode", "")
-							userinfocache.Set(token, v, cache.NoExpiration)
-						}
+						updateCachedQRCode(token, "")
 					}
 				} else if evt.Event == "passkey-request" {
 					if evt.PasskeyRequest != nil {
@@ -880,6 +870,22 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 	}
 	<-ctx.Done()
 	log.Info().Str("userid", userID).Msg("Received kill signal")
+}
+
+// updateCachedQRCode updates only the Qrcode field on the latest cached
+// userinfo entry for token so QR refreshes, timeouts, and pairing completion do
+// not overwrite concurrent updates (such as Jid from PairSuccess or Webhook/Events).
+func updateCachedQRCode(token, qrCode string) bool {
+	if token == "" {
+		return false
+	}
+	current, found := userinfocache.Get(token)
+	if !found {
+		return false
+	}
+	v := updateUserInfo(current, "Qrcode", qrCode)
+	userinfocache.Set(token, v, cache.NoExpiration)
+	return true
 }
 
 func (mycli *MyClient) sendAutomaticPresence() {
