@@ -528,12 +528,13 @@ func (s *server) UpdateWebhook() http.HandlerFunc {
 			eventstring = ""
 		}
 
-		if len(t.Events) > 0 {
+		updateEvents := len(t.Events) > 0 || !t.Active
+		if updateEvents {
 			_, err = s.db.Exec("UPDATE users SET webhook=$1, events=$2 WHERE id=$3", webhook, eventstring, txtid)
 
 			// Event subscriptions are persisted to the users table and
-			// userinfocache above; the event handler re-reads them per event.
-			if len(validEvents) > 0 {
+			// userinfocache below; the event handler re-reads them per event.
+			if len(validEvents) > 0 && t.Active {
 				log.Info().Strs("events", validEvents).Str("user", txtid).Msg("Updated event subscriptions")
 			}
 		} else {
@@ -547,7 +548,9 @@ func (s *server) UpdateWebhook() http.HandlerFunc {
 		}
 
 		v := updateUserInfo(r.Context().Value("userinfo"), "Webhook", webhook)
-		v = updateUserInfo(v, "Events", eventstring)
+		if updateEvents {
+			v = updateUserInfo(v, "Events", eventstring)
+		}
 		userinfocache.Set(token, v, cache.NoExpiration)
 
 		response := map[string]interface{}{"webhook": webhook, "events": validEvents, "active": t.Active}
@@ -615,7 +618,9 @@ func (s *server) SetWebhook() http.HandlerFunc {
 		}
 
 		v := updateUserInfo(r.Context().Value("userinfo"), "Webhook", webhook)
-		v = updateUserInfo(v, "Events", eventstring)
+		if len(t.Events) > 0 {
+			v = updateUserInfo(v, "Events", eventstring)
+		}
 		userinfocache.Set(token, v, cache.NoExpiration)
 
 		response := map[string]interface{}{"webhook": webhook}
