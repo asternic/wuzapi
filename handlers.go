@@ -161,16 +161,17 @@ func (s *server) authalice(next http.Handler) http.Handler {
 		if !found {
 			log.Info().Msg("Looking for user information in DB")
 			// Checks DB from matching user and store user values in context
-			rows, err := s.db.Query("SELECT id,name,webhook,jid,events,proxy_url,qrcode,history,hmac_key IS NOT NULL AND length(hmac_key) > 0,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END,COALESCE(media_delivery, 'base64') FROM users WHERE token=$1 LIMIT 1", token)
+			rows, err := s.db.Query("SELECT id,name,webhook,jid,events,proxy_url,qrcode,history,hmac_key,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END,COALESCE(media_delivery, 'base64') FROM users WHERE token=$1 LIMIT 1", token)
 			if err != nil {
 				s.Respond(w, r, http.StatusInternalServerError, err)
 				return
 			}
 			defer rows.Close()
 			var history sql.NullInt64
+			var hmacKey []byte
 			var s3Enabled, mediaDelivery string
 			for rows.Next() {
-				err = rows.Scan(&txtid, &name, &webhook, &jid, &events, &proxy_url, &qrcode, &history, &hasHmac, &s3Enabled, &mediaDelivery)
+				err = rows.Scan(&txtid, &name, &webhook, &jid, &events, &proxy_url, &qrcode, &history, &hmacKey, &s3Enabled, &mediaDelivery)
 				if err != nil {
 					s.Respond(w, r, http.StatusInternalServerError, err)
 					return
@@ -179,23 +180,29 @@ func (s *server) authalice(next http.Handler) http.Handler {
 				if history.Valid {
 					historyStr = fmt.Sprintf("%d", history.Int64)
 				}
+				hasHmac = len(hmacKey) > 0
+				hmacKeyEncrypted := ""
+				if hasHmac {
+					hmacKeyEncrypted = base64.StdEncoding.EncodeToString(hmacKey)
+				}
 
 				// Debug logging for history value
 				log.Debug().Str("userId", txtid).Bool("historyValid", history.Valid).Int64("historyValue", history.Int64).Str("historyStr", historyStr).Msg("User authentication - history debug")
 
 				v := Values{map[string]string{
-					"Id":            txtid,
-					"Name":          name,
-					"Jid":           jid,
-					"Webhook":       webhook,
-					"Token":         token,
-					"Proxy":         proxy_url,
-					"Events":        events,
-					"Qrcode":        qrcode,
-					"History":       historyStr,
-					"HasHmac":       strconv.FormatBool(hasHmac),
-					"S3Enabled":     s3Enabled,
-					"MediaDelivery": mediaDelivery,
+					"Id":               txtid,
+					"Name":             name,
+					"Jid":              jid,
+					"Webhook":          webhook,
+					"Token":            token,
+					"Proxy":            proxy_url,
+					"Events":           events,
+					"Qrcode":           qrcode,
+					"History":          historyStr,
+					"HasHmac":          strconv.FormatBool(hasHmac),
+					"HmacKeyEncrypted": hmacKeyEncrypted,
+					"S3Enabled":        s3Enabled,
+					"MediaDelivery":    mediaDelivery,
 				}}
 
 				userinfocache.Set(token, v, cache.NoExpiration)
