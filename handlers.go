@@ -6504,6 +6504,9 @@ func (s *server) EditUser() http.HandlerFunc {
 						updatedUserInfo = updateUserInfo(updatedUserInfo, "Proxy", "").(Values)
 					}
 				}
+				if user.S3Config != nil {
+					updatedUserInfo = applyS3ConfigToUserInfo(updatedUserInfo, user.S3Config)
+				}
 
 				// Update the cache
 				userinfocache.Set(currentToken, updatedUserInfo, cache.NoExpiration)
@@ -7271,6 +7274,24 @@ func (s *server) TestS3Connection() http.HandlerFunc {
 	}
 }
 
+func applyS3ConfigToUserInfo(info Values, cfg *S3Config) Values {
+	mediaDelivery := cfg.MediaDelivery
+	if mediaDelivery == "" {
+		mediaDelivery = "base64"
+	}
+	info = updateUserInfo(info, "S3Enabled", strconv.FormatBool(cfg.Enabled)).(Values)
+	info = updateUserInfo(info, "S3Endpoint", cfg.Endpoint).(Values)
+	info = updateUserInfo(info, "S3Region", cfg.Region).(Values)
+	info = updateUserInfo(info, "S3Bucket", cfg.Bucket).(Values)
+	info = updateUserInfo(info, "S3AccessKey", cfg.AccessKey).(Values)
+	info = updateUserInfo(info, "S3SecretKey", cfg.SecretKey).(Values)
+	info = updateUserInfo(info, "S3PathStyle", strconv.FormatBool(cfg.PathStyle)).(Values)
+	info = updateUserInfo(info, "S3PublicURL", cfg.PublicURL).(Values)
+	info = updateUserInfo(info, "MediaDelivery", mediaDelivery).(Values)
+	info = updateUserInfo(info, "S3RetentionDays", strconv.Itoa(cfg.RetentionDays)).(Values)
+	return info
+}
+
 // Delete S3 Configuration
 func (s *server) DeleteS3Config() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -7298,6 +7319,19 @@ func (s *server) DeleteS3Config() http.HandlerFunc {
 
 		// Remove S3 client
 		GetS3Manager().RemoveClient(txtid)
+
+		// Clear S3 fields in userinfocache so live events stop attempting S3 delivery
+		token := r.Context().Value("userinfo").(Values).Get("Token")
+		if cachedUserInfo, found := userinfocache.Get(token); found {
+			updatedUserInfo := applyS3ConfigToUserInfo(cachedUserInfo.(Values), &S3Config{
+				Enabled:       false,
+				PathStyle:     true,
+				MediaDelivery: "base64",
+				RetentionDays: 30,
+			})
+			userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
+			log.Info().Str("userID", txtid).Msg("User info cache cleared after S3 config deletion")
+		}
 
 		response := map[string]interface{}{"Details": "S3 configuration deleted successfully"}
 		responseJson, err := json.Marshal(response)
