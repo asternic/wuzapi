@@ -1063,21 +1063,6 @@ Response:
 
 ---
 
-## Send Template Message
-
-Sends a template message or reply. Template messages can contain call to action buttons: up to three quick replies, call button, and link button.
-
-Endpoint: _/chat/send/template_
-
-Method: **POST**
-
-
-```
-curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Phone":"5491155554444","Content":"Template content","Footer":"Some footer text","Buttons":[{"DisplayText":"Yes","Type":"quickreply"},{"DisplayText":"No","Type":"quickreply"},{"DisplayText":"Visit Site","Type":"url","Url":"https://www.fop2.com"},{"DisplayText":"Llamame","Type":"call","PhoneNumber":"1155554444"}]}' http://localhost:8080/chat/send/template
-```
-
----
-
 ## Send Carousel Message
 
 *POST /chat/send/carousel* — stdio: `chat.send.carousel`
