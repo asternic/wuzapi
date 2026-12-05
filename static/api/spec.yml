@@ -1330,7 +1330,7 @@ paths:
       tags:
         - User
       summary: Gets all contacts for the account
-      description: Gets complete list of contacts for the connected account
+      description: Gets complete list of contacts for the connected account. Returns an empty list when the server runs with WUZAPI_SKIP_CONTACTS=true or -skipcontacts.
       security:
         - ApiKeyAuth: []
       responses:

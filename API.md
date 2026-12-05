@@ -740,7 +740,7 @@ Response:
 
 ## Gets all contacts
 
-Gets all contacts for the account.
+Gets all contacts for the account. Returns an empty list when the server runs with `WUZAPI_SKIP_CONTACTS=true` or `-skipcontacts`.
 
 Endpoint: _/user/contacts_
 

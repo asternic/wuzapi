@@ -78,6 +78,7 @@ you can use to alter behaviour
 * -autopresence : automatic presence after connecting, either available (default) or unavailable
 * -proxypoolfallback : when every proxy pool entry is full, either block (default, refuse to connect) or direct (connect without a proxy)
 * -skipmedia : Skip downloading media from messages
+* -skipcontacts : Do not store contacts and chat settings synced from WhatsApp (see [Contact data minimization](#contact-data-minimization))
 * -wadebug : enable whatsmeow debug, either INFO or DEBUG levels are suported
 
 * -sslcertificate : SSL Certificate File
@@ -627,6 +628,20 @@ go build .
 ## Clients
 
 - [wuzapi TypeScript / Node Client](https://github.com/gusnips/wuzapi-node)
+
+## Contact data minimization
+
+By default, whatsmeow stores each linked account's address book (saved contact
+names, push names, business names and redacted phones) and per-chat settings
+(muted, pinned, archived) as WhatsApp syncs them. Set `WUZAPI_SKIP_CONTACTS=true`
+or pass `-skipcontacts` to keep that data out of the database, for example to
+follow data minimization under privacy laws such as LGPD or GDPR. Sending and
+receiving messages do not depend on it.
+
+With the option enabled, `GET /user/contacts` returns an empty list and message
+webhooks no longer include the saved contact name. Rows stored before the option
+was enabled are not removed. Combined with a `history` of 0 and `-skipmedia`,
+WuzAPI keeps no message content, media or address book for the account.
 
 ## Pairing history sync
 
