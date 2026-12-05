@@ -374,11 +374,14 @@ func (s *server) Disconnect() http.HandlerFunc {
 
 		_, running := getKillChannel(txtid)
 		client := clientManager.GetWhatsmeowClient(txtid)
-		if client == nil && !running {
+		// A user that the staged startup loop still holds has no session yet: taking it from the
+		// loop cancels its turn, and the branch below clears connected like any disconnect.
+		waiting := startupPending.take(txtid)
+		if client == nil && !running && !waiting {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
-		if running || (client != nil && client.IsConnected()) {
+		if running || waiting || (client != nil && client.IsConnected()) {
 			clientManager.stopSocketRecovery(txtid, false)
 			//if clientManager.GetWhatsmeowClient(txtid).IsLoggedIn() == true {
 			log.Info().Str("jid", jid).Msg("Disconnection successfull")
@@ -387,6 +390,11 @@ func (s *server) Disconnect() http.HandlerFunc {
 			clearEvents := r.URL.Query().Get("clear") == "true"
 			if err := s.setDisconnectedState(txtid, clearEvents); err != nil {
 				log.Warn().Str("txtid", txtid).Msg("Could not update users table on disconnect")
+				if waiting && !running && client == nil {
+					// Nothing was stopped: the user left the staged loop but connected=1 stays.
+					s.Respond(w, r, http.StatusInternalServerError, errors.New("could not update users table"))
+					return
+				}
 			} else {
 				log.Info().Str("txtid", txtid).Bool("clearedEvents", clearEvents).Msg("Update DB on disconnection")
 				if clearEvents {
@@ -1058,6 +1066,7 @@ func (s *server) GetStatus() http.HandlerFunc {
 			"s3_config":            s3Config,
 			"hmac_configured":      hmacConfigured,
 		}
+		addStartupPending(response, txtid)
 		responseJson, err := json.Marshal(response)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, err)
@@ -6010,6 +6019,7 @@ func (s *server) ListUsers() http.HandlerFunc {
 				"history":              user.History.Int64,
 				"days_to_sync_history": user.DaysToSyncHistory,
 			}
+			addStartupPending(userMap, user.Id)
 			// Add proxy_config
 			proxyURL := user.ProxyURL.String
 			userMap["proxy_config"] = proxyConfigResponse(proxyURL, user.WebhookUseProxy)
