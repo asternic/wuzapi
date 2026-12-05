@@ -45,7 +45,23 @@ var supportedEventTypes = []string{
 	"OfflineSyncCompleted",
 	"OfflineSyncPreview",
 
+	// Chat, message and contact state (changes made on other devices, and push name changes)
+	"Star",
+	"LabelEdit",
+	"LabelAssociationChat",
+	"LabelAssociationMessage",
+	"MarkChatAsRead",
+	"DeleteForMe",
+	"DeleteChat",
+	"ClearChat",
+	"Archive",
+	"Pin",
+	"Mute",
+	"Contact",
+	"PushName",
+
 	// Calls
+	"CallReject",
 	"CallOffer",
 	"CallAccept",
 	"CallTerminate",

@@ -1655,6 +1655,49 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "ChatPresence"
 		dowebhook = 1
 		log.Debug().Str("state", fmt.Sprintf("%s", evt.State)).Str("media", fmt.Sprintf("%s", evt.Media)).Str("chat", evt.MessageSource.Chat.String()).Str("sender", evt.MessageSource.Sender.String()).Msg("Chat Presence received")
+	case *events.Star:
+		postmap["type"] = "Star"
+		dowebhook = 1
+	case *events.LabelEdit:
+		postmap["type"] = "LabelEdit"
+		dowebhook = 1
+	case *events.LabelAssociationChat:
+		postmap["type"] = "LabelAssociationChat"
+		dowebhook = 1
+	case *events.LabelAssociationMessage:
+		postmap["type"] = "LabelAssociationMessage"
+		dowebhook = 1
+	case *events.MarkChatAsRead:
+		postmap["type"] = "MarkChatAsRead"
+		dowebhook = 1
+	case *events.DeleteForMe:
+		postmap["type"] = "DeleteForMe"
+		dowebhook = 1
+	case *events.DeleteChat:
+		postmap["type"] = "DeleteChat"
+		dowebhook = 1
+	case *events.ClearChat:
+		postmap["type"] = "ClearChat"
+		dowebhook = 1
+	case *events.Archive:
+		postmap["type"] = "Archive"
+		dowebhook = 1
+	case *events.Pin:
+		postmap["type"] = "Pin"
+		dowebhook = 1
+	case *events.Mute:
+		postmap["type"] = "Mute"
+		dowebhook = 1
+	case *events.Contact:
+		postmap["type"] = "Contact"
+		dowebhook = 1
+	case *events.PushName:
+		postmap["type"] = "PushName"
+		dowebhook = 1
+	case *events.CallReject:
+		postmap["type"] = "CallReject"
+		dowebhook = 1
+		log.Info().Str("event", fmt.Sprintf("%+v", evt)).Msg("Got call reject")
 	case *events.CallOffer:
 		postmap["type"] = "CallOffer"
 		dowebhook = 1
