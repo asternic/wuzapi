@@ -595,6 +595,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		log.Error().Err(err).Str("user_id", userID).Msg("Cannot resolve session device; refusing to select another device")
 		return
 	}
+	applyContactPrivacy(deviceStore, contactStoreSkipped())
 	s.syncUserJID(userID, token, textjid, canonicalStoreJID(deviceStore))
 
 	clientLog := waLog.Stdout("Client", *waDebug, *colorOutput)
@@ -948,6 +949,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			}
 		}
 	case *events.PairSuccess:
+		applyContactPrivacy(mycli.WAClient.Store, contactStoreSkipped())
 		log.Info().Str("userid", mycli.userID).Str("ID", evt.ID.String()).Str("BusinessName", evt.BusinessName).Str("Platform", evt.Platform).Msg("QR Pair Success")
 		jidStr := evt.ID.ToNonAD().String()
 		if mycli.WAClient.Store != nil && mycli.WAClient.Store.ID != nil {
