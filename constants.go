@@ -59,6 +59,7 @@ var supportedEventTypes = []string{
 	"Mute",
 	"Contact",
 	"PushName",
+	"PollVote",
 
 	// Calls
 	"CallReject",

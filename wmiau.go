@@ -297,6 +297,23 @@ func getUserWebhookUrl(token string) string {
 	return webhookurl
 }
 
+// pollVoteEvent builds the PollVote webhook event for a vote received in a
+// Message event. It carries the fields of the "pollVote" entry of the Message
+// event plus who voted and where.
+func pollVoteEvent(info *types.MessageInfo, pollVote map[string]interface{}) map[string]interface{} {
+	return map[string]interface{}{
+		"type":              "PollVote",
+		"pollCreationMsgID": pollVote["pollCreationMsgID"],
+		"chat":              info.Chat.String(),
+		"sender":            info.Sender.String(),
+		"isFromMe":          info.IsFromMe,
+		"timestamp":         info.Timestamp.Unix(),
+		"selectedOptions":   pollVote["selectedOptions"],
+		"selectedHashesB64": pollVote["selectedHashesB64"],
+		"event":             nil,
+	}
+}
+
 func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path string) {
 	webhookurl := getUserWebhookUrl(mycli.token)
 
@@ -1057,11 +1074,16 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					}
 				}
 
-				postmap["pollVote"] = map[string]interface{}{
+				pollVote := map[string]interface{}{
 					"pollCreationMsgID": pollMsgID,
 					"selectedOptions":   selected,
 					"selectedHashesB64": hashB64,
 				}
+				postmap["pollVote"] = pollVote
+
+				// The same data as its own event, so a session that does not
+				// subscribe to Message still learns the vote.
+				sendEventWithWebHook(mycli, pollVoteEvent(&evt.Info, pollVote), "")
 			}
 		}
 

@@ -271,7 +271,7 @@ The following _webhook_ endpoints are used to get or set the webhook that will b
 * HistorySync
 * ChatPresence
 
-Changes to chats, messages and contacts are delivered as their own event types: `Star`, `LabelEdit`, `LabelAssociationChat`, `LabelAssociationMessage`, `MarkChatAsRead`, `DeleteForMe`, `DeleteChat`, `ClearChat`, `Archive`, `Pin`, `Mute`, `Contact` and `PushName`. A rejected call is delivered as `CallReject`. Subscribe to them by name, or with `All`.
+Changes to chats, messages and contacts are delivered as their own event types: `Star`, `LabelEdit`, `LabelAssociationChat`, `LabelAssociationMessage`, `MarkChatAsRead`, `DeleteForMe`, `DeleteChat`, `ClearChat`, `Archive`, `Pin`, `Mute`, `Contact` and `PushName`. A vote on a poll is also delivered as `PollVote`, with the same `pollCreationMsgID`, `selectedOptions` and `selectedHashesB64` as the `pollVote` field of the `Message` event, so a session that does not subscribe to `Message` still receives votes. A rejected call is delivered as `CallReject`. Subscribe to them by name, or with `All`.
 
 
 ## Sets webhook
