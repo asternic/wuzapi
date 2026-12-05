@@ -235,6 +235,9 @@ WUZAPI_GLOBAL_WEBHOOK= # Global webhook URL for all instances
 WUZAPI_AUTO_PRESENCE=available # use unavailable to preserve primary-phone push notifications
 WUZAPI_PROXY_POOL_FALLBACK=block # use direct to connect without a proxy when the proxy pool is full
 WUZAPI_HISTORY_TRIM_INTERVAL=1 # trim a chat's history on every Nth saved message
+WUZAPI_STARTUP_CONNECT_GAP= # e.g. 10m: connect the sessions one at a time at startup (empty or 0: all at once)
+WUZAPI_STARTUP_CONNECT_FIRST= # comma-separated user names that connect first
+WUZAPI_STARTUP_CONNECT_UNTIL= # RFC3339 time: the gap applies only to a start before it
 ```
 
 `WUZAPI_AUTO_PRESENCE` controls the presence announced after a session connects or
@@ -246,6 +249,42 @@ client offline so WhatsApp continues sending push notifications to the primary p
 enabled proxies but all of them are at capacity. The default `block` refuses the connect
 with `503`, so a number never silently connects from the host IP. Set it to `direct` to
 connect without a proxy instead; nothing is saved, so the next connect tries the pool again.
+
+### Staged startup connect
+
+At startup WuzAPI reconnects every session that was connected at shutdown, all in the
+same second. With many sessions this can open all connections at once, which WhatsApp or
+a shared proxy may not accept well. Set `WUZAPI_STARTUP_CONNECT_GAP` to connect them one
+at a time instead: the first session connects at once and each next one connects the
+gap after the previous one started.
+
+```
+WUZAPI_STARTUP_CONNECT_GAP=10m
+WUZAPI_STARTUP_CONNECT_FIRST=alpha,beta
+WUZAPI_STARTUP_CONNECT_UNTIL=2026-12-31T00:00:00Z
+```
+
+* `WUZAPI_STARTUP_CONNECT_GAP`: a Go duration such as `30s` or `10m`, at most `24h`. Unset,
+  empty or `0` keeps the default behavior (all sessions at once). A value that is set but
+  invalid (for example `10min`, or a negative number) logs one error and uses `10m`, so a
+  typo does not turn the staging off.
+* `WUZAPI_STARTUP_CONNECT_FIRST`: comma-separated user names (`users.name`) that connect first,
+  in that order. Every other session follows, sorted by name. A name that matches no
+  connected user is ignored with a warning. It has no effect without a gap.
+* `WUZAPI_STARTUP_CONNECT_UNTIL`: an RFC3339 time that makes the gap a one-shot window.
+  When set, the gap applies only to a process that starts before that time; a later start
+  connects every session at once. Unset or empty: the gap applies at every start. An invalid
+  value logs one error and the gap applies. It is read once at startup and ignored without a gap.
+
+The sessions connect in a background goroutine, so `/health` and the HTTP server do not
+wait. With N sessions the last one connects (N-1) times the gap after the start. A session
+that waits answers sends with `no session`; WhatsApp keeps what it missed and delivers it
+after the session connects. While a session waits, `/session/status` and its row in
+`/admin/users` report `connected: false` plus `startupPending: true` and `startupConnectAt`
+(an RFC3339 estimate). At its turn a session is read again from the database and goes through the
+same reservation as `/session/connect`: a session that was connected or disconnected in the
+meantime is skipped and does not use up a gap. `POST /session/disconnect` on a waiting
+session cancels its turn and clears `connected`. The loop stops on SIGTERM or SIGINT.
 
 ### Closed-socket recovery
 

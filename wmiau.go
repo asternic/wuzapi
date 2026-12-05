@@ -383,86 +383,93 @@ func checkIfSubscribedToEvent(subscribedEvents []string, eventType string, userI
 
 // Connects to Whatsapp Websocket on server startup if last state was connected
 func (s *server) connectOnStartup() {
-	rows, err := s.db.Queryx("SELECT id,name,token,jid,webhook,events,proxy_url,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END AS s3_enabled,media_delivery,COALESCE(history, 0) as history,hmac_key FROM users WHERE connected=1")
+	// With WUZAPI_STARTUP_CONNECT_GAP the sessions connect one at a time in the background,
+	// unless the WUZAPI_STARTUP_CONNECT_UNTIL window is over at this start.
+	if settings := startupConnectSettingsFromEnv(); settings.Gap > 0 {
+		if settings.windowEnded(time.Now()) {
+			log.Info().Time("until", settings.Until).Msg("Staged startup connect window ended; connecting every session at once")
+		} else {
+			s.stagedStartupConnect(settings)
+			return
+		}
+	}
+	rows, err := s.db.Queryx(startupUsersQuery)
 	if err != nil {
 		log.Error().Err(err).Msg("DB Problem")
 		return
 	}
 	defer rows.Close()
 	for rows.Next() {
-		txtid := ""
-		token := ""
-		jid := ""
-		name := ""
-		webhook := ""
-		events := ""
-		proxy_url := ""
-		s3_enabled := ""
-		media_delivery := ""
-		var history int
-		var hmac_key []byte
-		err = rows.Scan(&txtid, &name, &token, &jid, &webhook, &events, &proxy_url, &s3_enabled, &media_delivery, &history, &hmac_key)
+		u, err := scanStartupUser(rows)
 		if err != nil {
 			log.Error().Err(err).Msg("DB Problem")
 			return
-		} else {
-			hmacKeyEncrypted := ""
-			if len(hmac_key) > 0 {
-				hmacKeyEncrypted = base64.StdEncoding.EncodeToString(hmac_key)
-			}
-
-			log.Info().Str("userid", txtid).Msg("Connect to Whatsapp on startup")
-			v := Values{map[string]string{
-				"Id":               txtid,
-				"Name":             name,
-				"Jid":              jid,
-				"Webhook":          webhook,
-				"Token":            token,
-				"Proxy":            proxy_url,
-				"Events":           events,
-				"S3Enabled":        s3_enabled,
-				"MediaDelivery":    media_delivery,
-				"History":          fmt.Sprintf("%d", history),
-				"HmacKeyEncrypted": hmacKeyEncrypted,
-			}}
-			userinfocache.Set(token, v, cache.NoExpiration)
-			// Gets and set subscription to webhook events
-			eventarray := strings.Split(events, ",")
-
-			var subscribedEvents []string
-			if len(eventarray) == 1 && eventarray[0] == "" {
-				subscribedEvents = []string{}
-			} else {
-				for _, arg := range eventarray {
-					if !Find(supportedEventTypes, arg) {
-						log.Warn().Str("Type", arg).Msg("Event type discarded")
-						continue
-					}
-					if !Find(subscribedEvents, arg) {
-						subscribedEvents = append(subscribedEvents, arg)
-					}
-				}
-
-			}
-			eventstring := strings.Join(subscribedEvents, ",")
-			log.Info().Str("events", eventstring).Str("jid", jid).Msg("Attempt to connect")
-			kill, _, err := s.prepareClientStart(txtid, false)
-			if err != nil {
-				log.Warn().Err(err).Str("user_id", txtid).Msg("Skipping startup reconnect")
-				continue
-			}
-			go s.startClient(txtid, jid, token, kill)
-
-			// Initialize S3 client if configured
-			go func(userID string) {
-				GetS3Manager().EnsureClientFromDB(userID)
-			}(txtid)
 		}
+		_ = s.connectStartupUser(u)
 	}
 	err = rows.Err()
 	if err != nil {
 		log.Error().Err(err).Msg("DB Problem")
 	}
+}
+
+// connectStartupUser starts the session of one connected=1 user. It returns the error of
+// prepareClientStart (errSessionActive when the user already has a session) after logging it.
+func (s *server) connectStartupUser(u startupUser) error {
+	txtid, name, token, jid, webhook, events := u.ID, u.Name, u.Token, u.JID, u.Webhook, u.Events
+	proxy_url, s3_enabled, media_delivery, history := u.ProxyURL, u.S3Enabled, u.MediaDelivery, u.History
+	hmacKeyEncrypted := ""
+	if len(u.HmacKey) > 0 {
+		hmacKeyEncrypted = base64.StdEncoding.EncodeToString(u.HmacKey)
+	}
+
+	log.Info().Str("userid", txtid).Msg("Connect to Whatsapp on startup")
+	v := Values{map[string]string{
+		"Id":               txtid,
+		"Name":             name,
+		"Jid":              jid,
+		"Webhook":          webhook,
+		"Token":            token,
+		"Proxy":            proxy_url,
+		"Events":           events,
+		"S3Enabled":        s3_enabled,
+		"MediaDelivery":    media_delivery,
+		"History":          fmt.Sprintf("%d", history),
+		"HmacKeyEncrypted": hmacKeyEncrypted,
+	}}
+	userinfocache.Set(token, v, cache.NoExpiration)
+	// Gets and set subscription to webhook events
+	eventarray := strings.Split(events, ",")
+
+	var subscribedEvents []string
+	if len(eventarray) == 1 && eventarray[0] == "" {
+		subscribedEvents = []string{}
+	} else {
+		for _, arg := range eventarray {
+			if !Find(supportedEventTypes, arg) {
+				log.Warn().Str("Type", arg).Msg("Event type discarded")
+				continue
+			}
+			if !Find(subscribedEvents, arg) {
+				subscribedEvents = append(subscribedEvents, arg)
+			}
+		}
+
+	}
+	eventstring := strings.Join(subscribedEvents, ",")
+	log.Info().Str("events", eventstring).Str("jid", jid).Msg("Attempt to connect")
+	kill, _, err := s.prepareClientStart(txtid, false)
+	if err != nil {
+		log.Warn().Err(err).Str("user_id", txtid).Msg("Skipping startup reconnect")
+		return err
+	}
+	go s.startClient(txtid, jid, token, kill)
+
+	// Initialize S3 client if configured
+	go func(userID string) {
+		GetS3Manager().EnsureClientFromDB(userID)
+	}(txtid)
+	return nil
 }
 
 func parseJID(arg string) (types.JID, bool) {
