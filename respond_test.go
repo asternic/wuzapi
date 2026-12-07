@@ -51,6 +51,15 @@ func TestRespondEnvelope(t *testing.T) {
 				"data": []interface{}{"photo-id"},
 			},
 		},
+		{
+			name:   "structured map does not panic",
+			status: http.StatusOK,
+			data:   map[string]interface{}{"status": "passkey_response_sent"},
+			want: map[string]interface{}{
+				"code": float64(200), "success": true,
+				"data": map[string]interface{}{"status": "passkey_response_sent"},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
