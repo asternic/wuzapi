@@ -35,6 +35,9 @@ const (
 	retryInterval = 3 * time.Second
 )
 
+// Event producers can be tested without a live RabbitMQ broker.
+var publishEventToRabbit = sendToGlobalRabbit
+
 // setRabbitConnection publishes the RabbitMQ state under rabbitMu. Publishers
 // read this state while the reconnection goroutine replaces it, so the swap must
 // be atomic with respect to them: without the lock a publisher can observe

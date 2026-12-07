@@ -404,7 +404,11 @@ func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path 
 	// Get global webhook if configured
 	safeGo("sendToGlobalWebHook", func() { sendToGlobalWebHook(jsonData, mycli.token, mycli.userID) })
 
-	safeGo("sendToGlobalRabbit", func() { sendToGlobalRabbit(jsonData, mycli.token, mycli.userID) })
+	// API sends already publish the legacy Message event in
+	// publishSentMessageEvent. SendMessage adds webhook/stdio delivery only.
+	if eventType != "SendMessage" {
+		safeGo("sendToGlobalRabbit", func() { publishEventToRabbit(jsonData, mycli.token, mycli.userID) })
+	}
 }
 
 func checkIfSubscribedToEvent(subscribedEvents []string, eventType string, userId string) bool {
