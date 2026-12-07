@@ -267,6 +267,7 @@ curl -s -X POST -H 'Authorization: {{WUZAPI_ADMIN_TOKEN}}' http://localhost:8080
 The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
 * Message
+* SendMessage (message sent through the API, delivered with `source: "api"`)
 * ReadReceipt
 * HistorySync
 * ChatPresence
@@ -1063,21 +1064,6 @@ Response:
 
 ---
 
-## Send Template Message
-
-Sends a template message or reply. Template messages can contain call to action buttons: up to three quick replies, call button, and link button.
-
-Endpoint: _/chat/send/template_
-
-Method: **POST**
-
-
-```
-curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Phone":"5491155554444","Content":"Template content","Footer":"Some footer text","Buttons":[{"DisplayText":"Yes","Type":"quickreply"},{"DisplayText":"No","Type":"quickreply"},{"DisplayText":"Visit Site","Type":"url","Url":"https://www.fop2.com"},{"DisplayText":"Llamame","Type":"call","PhoneNumber":"1155554444"}]}' http://localhost:8080/chat/send/template
-```
-
----
-
 ## Send Carousel Message
 
 *POST /chat/send/carousel* — stdio: `chat.send.carousel`
@@ -1168,7 +1154,9 @@ an `Id` does not provide idempotency and does not replace an existing history ro
 
 ## Send Audio Message
 
-Sends an Audio message. Audio must be in Opus format and base64 encoded in embedded format.
+Sends an Audio message, base64 encoded in embedded format or as an HTTP URL.
+
+When FFmpeg is installed (it is in the Docker image), audio WhatsApp would not play is converted automatically: voice notes (`ptt`, the default) become Ogg/Opus, so browser recordings (WebM from Chrome/Firefox, MP4/AAC from Safari) work as voice notes; regular audio files that are not Ogg/Opus, MP3, AAC/M4A or AMR are converted too. When `Seconds` or `Waveform` are omitted they are filled from the audio, so voice notes show their duration and waveform. Inputs that are already compatible are sent unchanged. Set `"convert": false` to send the bytes as given. Inputs that cannot be probed keep the previous behavior; inputs without an audio stream return 422.
 
 Endpoint: _/chat/send/audio_
 
@@ -1213,7 +1201,9 @@ curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"
 
 ## Send Video Message
 
-Sends a Video message. Video must be in mp4 or 3gpp and base64 encoded in embedded format. You can optionally specify a text Caption and a JpegThumbnail
+Sends a Video message, base64 encoded in embedded format or as an HTTP URL. You can optionally specify a text Caption and a JpegThumbnail.
+
+When FFmpeg is installed, videos that are not MP4 with H.264 video (and AAC audio, if any) — for example WebM recorded by browsers, MOV or HEVC from phones — are converted to MP4 H.264/AAC (max 1280 px wide). Duration, width and height are filled in, and a thumbnail is generated when JpegThumbnail is omitted. Set `"convert": false` to send the bytes as given.
 
 Endpoint: _/chat/send/video_
 
@@ -2524,4 +2514,14 @@ All endpoints use the user `token` header and require a connected session.
 | GET | `/group/stats` | `?groupJID=&days=30` | Messages per member, per day and per type, active and silent members, computed from this instance's message history (history must be enabled). |
 
 Stdio methods: `newsletter.create`, `newsletter.info`, `newsletter.messages`, `newsletter.updates`, `newsletter.subscribe`, `newsletter.react`, `newsletter.markviewed`, `community.list`, `community.link`, `community.unlink`, `community.subgroups`, `community.participants`, `group.members.export`, `group.stats` (query parameters go in `params`).
+
+Group metrics use the WhatsApp send time (`sent_at`), falling back to the storage
+time for legacy rows without it. Phone-number and LID aliases for each member,
+including messages sent by the account through the API, count as one sender.
+
+## Brazilian ninth digit
+
+Many Brazilian mobile accounts still live under the 12-digit number (55 + area code + 8 digits) while systems store the 13-digit form with the extra 9, or the reverse. Sending to the wrong form fails ("no LID found") or goes nowhere.
+
+For bare Brazilian mobile numbers (`55` + area code + 8 or 9 digits starting with 6-9) that are not already mapped to a LID, send endpoints ask WhatsApp which form exists and send to it. WhatsApp currently answers with the account's LID, which is then used as the recipient. Answers are cached for 24 hours (30 minutes when neither form exists). If WhatsApp cannot answer, the number is used as given. Explicit JIDs (`...@s.whatsapp.net`, `...@lid`) are never changed.
 

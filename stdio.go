@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -185,15 +186,45 @@ func (ss *stdioServer) handleRequest(requestBytes []byte) {
 	ss.routeRequest(&req)
 }
 
+func validateSinglePathSegment(val string) bool {
+	if val == "" || val == "." || val == ".." {
+		return false
+	}
+	return !strings.ContainsAny(val, "/\\?#\r\n")
+}
+
+func formatStdioQueryValue(v interface{}) string {
+	if f, ok := v.(float64); ok && f == math.Trunc(f) && !math.IsInf(f, 0) && !math.IsNaN(f) && f >= -9007199254740992 && f <= 9007199254740992 {
+		return strconv.FormatInt(int64(f), 10)
+	}
+	return fmt.Sprint(v)
+}
+
+func appendStdioQueryParams(basePath string, params map[string]interface{}, keys ...string) string {
+	if len(params) == 0 {
+		return basePath
+	}
+	query := url.Values{}
+	for _, key := range keys {
+		if value, ok := params[key]; ok && value != nil {
+			query.Set(key, formatStdioQueryValue(value))
+		}
+	}
+	if encoded := query.Encode(); encoded != "" {
+		return basePath + "?" + encoded
+	}
+	return basePath
+}
+
 // routeRequest dispatches the request to the appropriate HTTP handler
-// getUserIdParam extracts and validates userId from request params
+// getUserIdParam extracts, validates, and URL-escapes userId from request params
 func (ss *stdioServer) getUserIdParam(req *jsonRpcRequest) (string, bool) {
 	userId, ok := req.Params["userId"].(string)
-	if !ok || userId == "" {
+	if !ok || !validateSinglePathSegment(userId) {
 		ss.sendError(req.ID, 400, "missing or invalid userId parameter")
 		return "", false
 	}
-	return userId, true
+	return url.PathEscape(userId), true
 }
 
 func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
@@ -265,7 +296,7 @@ func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
 		httpPath = "/session/status"
 	case "session.disconnect":
 		httpMethod = "POST"
-		httpPath = "/session/disconnect"
+		httpPath = appendStdioQueryParams("/session/disconnect", req.Params, "clear")
 	case "session.logout":
 		httpMethod = "POST"
 		httpPath = "/session/logout"
@@ -283,7 +314,7 @@ func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
 		httpPath = "/session/passkey-status"
 	case "session.history":
 		httpMethod = "GET"
-		httpPath = "/session/history"
+		httpPath = appendStdioQueryParams("/session/history", req.Params, "count", "chat_jid", "oldest_msg_id", "oldest_msg_from_me", "oldest_msg_timestamp")
 	case "session.history.set":
 		httpMethod = "POST"
 		httpPath = "/session/history"
@@ -405,14 +436,7 @@ func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
 		httpPath = "/chat/downloaddocument"
 	case "chat.conversations", "chat.messages":
 		httpMethod = "GET"
-		httpPath = "/chat/" + strings.TrimPrefix(req.Method, "chat.")
-		query := url.Values{}
-		for _, key := range []string{"chat_jid", "limit", "offset", "before"} {
-			if value, ok := req.Params[key]; ok {
-				query.Set(key, fmt.Sprint(value))
-			}
-		}
-		httpPath += "?" + query.Encode()
+		httpPath = appendStdioQueryParams("/chat/"+strings.TrimPrefix(req.Method, "chat."), req.Params, "chat_jid", "limit", "offset", "before")
 	case "chat.history":
 		httpMethod = "GET"
 		chatJID, ok := req.Params["chat_jid"].(string)
@@ -420,11 +444,12 @@ func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
 			ss.sendError(req.ID, 400, "missing or invalid chat_jid parameter")
 			return
 		}
-		httpPath = "/chat/history?chat_jid=" + chatJID
-		// Add optional limit parameter
-		if limit, ok := req.Params["limit"].(float64); ok {
-			httpPath += fmt.Sprintf("&limit=%d", int(limit))
+		query := url.Values{}
+		query.Set("chat_jid", chatJID)
+		if limit, ok := req.Params["limit"]; ok && limit != nil {
+			query.Set("limit", formatStdioQueryValue(limit))
 		}
+		httpPath = "/chat/history?" + query.Encode()
 
 	// User info
 	case "user.contacts":
@@ -454,11 +479,11 @@ func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
 	case "user.lid":
 		httpMethod = "GET"
 		jid, ok := req.Params["jid"].(string)
-		if !ok || jid == "" {
+		if !ok || !validateSinglePathSegment(jid) {
 			ss.sendError(req.ID, 400, "missing or invalid jid parameter")
 			return
 		}
-		httpPath = "/user/lid/" + jid
+		httpPath = "/user/lid/" + url.PathEscape(jid)
 
 	// Status
 	case "status.set.text":
@@ -479,10 +504,10 @@ func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
 		httpPath = "/group/create"
 	case "group.info":
 		httpMethod = "GET"
-		httpPath = "/group/info"
+		httpPath = appendStdioQueryParams("/group/info", req.Params, "groupJID")
 	case "group.invitelink":
 		httpMethod = "GET"
-		httpPath = "/group/invitelink"
+		httpPath = appendStdioQueryParams("/group/invitelink", req.Params, "groupJID", "reset")
 	case "group.photo":
 		httpMethod = "POST"
 		httpPath = "/group/photo"
@@ -630,6 +655,11 @@ func (ss *stdioServer) executeHTTPHandler(req *jsonRpcRequest, httpMethod, httpP
 			return
 		}
 		body = bytes.NewReader(jsonParams)
+	}
+
+	if _, err := url.ParseRequestURI(httpPath); err != nil {
+		ss.sendError(req.ID, 400, fmt.Sprintf("invalid request path: %v", err))
+		return
 	}
 
 	httpReq := httptest.NewRequest(httpMethod, httpPath, body)

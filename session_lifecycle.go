@@ -44,6 +44,16 @@ func sessionContext(kill <-chan bool) (context.Context, context.CancelFunc) {
 	return ctx, cancel
 }
 
+// qrPairingFailed reports whether a closed QR channel ended without a login:
+// no success event, and the client isn't logged in (whatsmeow reports an
+// unexpected-state event when pairing already happened before the channel
+// was set up). A pairing error can come after whatsmeow already set
+// Store.ID (e.g. the device store failed to save), so Store.ID alone can't
+// tell. Passkey errors leave the channel open and never reach this check.
+func qrPairingFailed(paired bool, client *whatsmeow.Client) bool {
+	return !paired && !client.IsLoggedIn()
+}
+
 // A manual disconnect can stop Whatsmeow's QR emitter without closing its
 // output channel. Session shutdown must not depend on that channel closing.
 func receiveSessionQR(ctx context.Context, qrChan <-chan whatsmeow.QRChannelItem) (whatsmeow.QRChannelItem, bool) {

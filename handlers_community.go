@@ -588,9 +588,10 @@ func (s *server) ExportGroupMembers() http.HandlerFunc {
 }
 
 type historyRow struct {
-	SenderJID   string    `db:"sender_jid"`
-	Timestamp   time.Time `db:"timestamp"`
-	MessageType string    `db:"message_type"`
+	SenderJID   string     `db:"sender_jid"`
+	Timestamp   time.Time  `db:"timestamp"`
+	SentAt      *time.Time `db:"sent_at"`
+	MessageType string     `db:"message_type"`
 }
 
 type groupStats struct {
@@ -618,8 +619,63 @@ type dayStat struct {
 	Messages int    `json:"Messages"`
 }
 
-func computeGroupStats(rows []historyRow, members []groupMember, loc *time.Location) groupStats {
+func normalizeGroupSender(value string) string {
+	if strings.Count(value, "@") == 1 {
+		if jid, err := types.ParseJID(value); err == nil {
+			return jid.ToNonAD().String()
+		}
+	}
+	return value
+}
+
+func computeGroupStats(rows []historyRow, members []groupMember, loc *time.Location, ownJIDs ...types.JID) groupStats {
 	st := groupStats{BySender: []senderStat{}, ByDay: []dayStat{}, ByType: map[string]int{}}
+	aliases := map[string]string{}
+	for _, member := range members {
+		canonical := ""
+		for _, value := range []string{member.JID, member.LID, member.PhoneNumber} {
+			if value == "" {
+				continue
+			}
+			value = normalizeGroupSender(value)
+			if canonical == "" {
+				canonical = value
+			}
+			aliases[value] = canonical
+		}
+	}
+	// Outgoing API history uses "me". Resolve both of the account's JIDs so
+	// it still matches a member when the group exposes only its LID.
+	owner := ""
+	for _, jid := range ownJIDs {
+		if canonical := aliases[jid.ToNonAD().String()]; canonical != "" {
+			owner = canonical
+			break
+		}
+	}
+	if owner == "" {
+		for _, jid := range ownJIDs {
+			if !jid.IsEmpty() {
+				owner = jid.ToNonAD().String()
+				break
+			}
+		}
+	}
+	if owner != "" {
+		aliases["me"] = owner
+		for _, jid := range ownJIDs {
+			if !jid.IsEmpty() {
+				aliases[jid.ToNonAD().String()] = owner
+			}
+		}
+	}
+	resolveSender := func(value string) string {
+		value = normalizeGroupSender(value)
+		if canonical := aliases[value]; canonical != "" {
+			return canonical
+		}
+		return value
+	}
 	senders := map[string]*senderStat{}
 	days := map[string]int{}
 	for _, row := range rows {
@@ -628,20 +684,21 @@ func computeGroupStats(rows []historyRow, members []groupMember, loc *time.Locat
 		}
 		st.Messages++
 		st.ByType[row.MessageType]++
-		sender := row.SenderJID
-		if i := strings.Index(sender, ":"); i >= 0 && strings.Contains(sender, "@") { // drop device suffix
-			sender = sender[:i] + sender[strings.Index(sender, "@"):]
-		}
+		sender := resolveSender(row.SenderJID)
 		ss := senders[sender]
 		if ss == nil {
 			ss = &senderStat{Sender: sender}
 			senders[sender] = ss
 		}
 		ss.Messages++
-		if t := row.Timestamp.Unix(); t > ss.LastAt {
+		sentAt := row.Timestamp
+		if row.SentAt != nil {
+			sentAt = *row.SentAt
+		}
+		if t := sentAt.Unix(); t > ss.LastAt {
 			ss.LastAt = t
 		}
-		days[row.Timestamp.In(loc).Format("2006-01-02")]++
+		days[sentAt.In(loc).Format("2006-01-02")]++
 	}
 	for _, ss := range senders {
 		st.BySender = append(st.BySender, *ss)
@@ -659,7 +716,7 @@ func computeGroupStats(rows []historyRow, members []groupMember, loc *time.Locat
 	st.ActiveSenders = len(senders)
 	st.MemberCount = len(members)
 	for _, m := range members {
-		if senders[m.JID] == nil && senders[m.PhoneNumber] == nil && senders[m.LID] == nil {
+		if senders[resolveSender(m.JID)] == nil && senders[resolveSender(m.PhoneNumber)] == nil && senders[resolveSender(m.LID)] == nil {
 			st.SilentMembers++
 		}
 	}
@@ -668,6 +725,12 @@ func computeGroupStats(rows []historyRow, members []groupMember, loc *time.Locat
 
 // GroupStats computes activity metrics from this instance's message history.
 func (s *server) GroupStats() http.HandlerFunc {
+	return s.groupStatsHandler(func(ctx context.Context, client *whatsmeow.Client, jid types.JID) (*types.GroupInfo, error) {
+		return client.GetGroupInfo(ctx, jid)
+	})
+}
+
+func (s *server) groupStatsHandler(getInfo func(context.Context, *whatsmeow.Client, types.JID) (*types.GroupInfo, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		client := s.sessionClient(w, r)
 		if client == nil {
@@ -686,15 +749,20 @@ func (s *server) GroupStats() http.HandlerFunc {
 		since := time.Now().AddDate(0, 0, -days)
 		var members []groupMember
 		name := ""
-		if info, err := client.GetGroupInfo(r.Context(), group); err == nil {
+		if info, err := getInfo(r.Context(), client, group); err == nil {
 			members, name = groupMembers(info), info.Name
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		var rows []historyRow
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
-		query := s.db.Rebind("SELECT sender_jid, timestamp, message_type FROM message_history WHERE user_id = ? AND chat_jid = ? AND timestamp >= ? ORDER BY timestamp LIMIT 200000")
-		if err := s.db.SelectContext(ctx, &rows, query, userID, group.String(), since); err != nil {
+		// sent_at is stored in UTC. Keep timestamp as a fallback for legacy
+		// rows, whose insertion time uses the server's local zone.
+		query := s.db.Rebind(`SELECT sender_jid, timestamp, sent_at, message_type FROM message_history
+			WHERE user_id = ? AND chat_jid = ?
+			AND (sent_at >= ? OR (sent_at IS NULL AND timestamp >= ?))
+			ORDER BY COALESCE(sent_at, timestamp) LIMIT 200000`)
+		if err := s.db.SelectContext(ctx, &rows, query, userID, group.String(), since.UTC(), since); err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, fmt.Errorf("could not read history: %v", err))
 			return
 		}
@@ -702,9 +770,13 @@ func (s *server) GroupStats() http.HandlerFunc {
 		if loc == nil {
 			loc = time.UTC
 		}
-		st := computeGroupStats(rows, members, loc)
+		var ownJIDs []types.JID
+		if client.Store != nil {
+			ownJIDs = []types.JID{client.Store.GetJID(), client.Store.GetLID()}
+		}
+		st := computeGroupStats(rows, members, loc, ownJIDs...)
 		st.GroupJID, st.Name, st.Since = group.String(), name, since.Unix()
-		st.Note = "Computed from this instance's message history (requires history enabled); messages sent while the session was offline or before it was connected are not counted."
+		st.Note = "Computed from retained message history (requires history enabled), using WhatsApp send time when known and storage time for legacy rows. Missing or expired history is not counted."
 		s.respondValue(w, r, st)
 	}
 }
