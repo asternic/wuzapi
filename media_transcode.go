@@ -48,8 +48,33 @@ var (
 	voiceWaveform          = ffmpegWaveform
 )
 
+// All outgoing media subprocesses share the media capacity and shutdown context.
+// Start the operation timeout after acquiring capacity so queued work gets the
+// same processing budget as work that can start immediately.
+func outgoingMediaContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc, error) {
+	ctx, cancel, err := mediaContext(parent)
+	if err != nil {
+		return nil, nil, err
+	}
+	store, _ := getMediaStore()
+	release, err := store.acquire(ctx)
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	ctx, timeoutCancel := context.WithTimeout(ctx, timeout)
+	return ctx, func() {
+		timeoutCancel()
+		release()
+		cancel()
+	}, nil
+}
+
 func ffprobeMedia(ctx context.Context, path string) (mediaProbe, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel, err := outgoingMediaContext(ctx, 20*time.Second)
+	if err != nil {
+		return mediaProbe{}, err
+	}
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file",
 		"-show_entries", "format=format_name,duration:stream=codec_type,codec_name,width,height",
@@ -128,11 +153,6 @@ func ffmpegTranscode(ctx context.Context, src *mediaFile, kind string) (*mediaFi
 	if err != nil {
 		return nil, err
 	}
-	release, err := store.acquire(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
 	limit, mime, name := audioTranscodeLimit, voiceMime, "audio.ogg"
 	args := []string{"-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-format_whitelist", transcodeDemuxers, "-i", src.Path}
 	switch kind {
@@ -146,19 +166,22 @@ func ffmpegTranscode(ctx context.Context, src *mediaFile, kind string) (*mediaFi
 	case "video":
 		limit, mime, name = videoTranscodeLimit, videoMime, "video.mp4"
 		args = append(args, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
-			"-pix_fmt", "yuv420p", "-vf", "scale='min(1280,iw)':-2", "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+			"-pix_fmt", "yuv420p", "-vf", "scale='max(2,trunc(min(1280,iw)/2)*2)':-2", "-c:a", "aac", "-b:a", "96k", "-ac", "2",
 			"-movflags", "+faststart", "-fs", strconv.FormatInt(fetchVideoMaxBytes, 10), "-f", "mp4")
 	default:
 		return nil, fmt.Errorf("unsupported transcode kind %q", kind)
 	}
+	tctx, cancel, err := outgoingMediaContext(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
 	out, file, err := store.create(name, mime)
 	if err != nil {
 		return nil, err
 	}
 	file.Close()
 	args = append(args, out.Path)
-	tctx, cancel := context.WithTimeout(ctx, limit)
-	defer cancel()
 	cmd := exec.CommandContext(tctx, "ffmpeg", args...)
 	var diagnostics cappedMediaLog
 	cmd.Stderr = &diagnostics
@@ -176,7 +199,10 @@ func ffmpegTranscode(ctx context.Context, src *mediaFile, kind string) (*mediaFi
 // ffmpegWaveform returns 64 amplitude samples (0-100), the format WhatsApp
 // clients use to draw a voice note.
 func ffmpegWaveform(ctx context.Context, path string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel, err := outgoingMediaContext(ctx, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
 		"-i", path, "-t", "600", "-ac", "1", "-ar", "4000", "-f", "s16le", "-")
@@ -305,7 +331,10 @@ func prepareOutgoingVideo(ctx context.Context, media *mediaFile, convert bool) (
 // ffmpegVideoThumbnail grabs an early frame so videos sent without a
 // JPEGThumbnail do not show a black preview.
 func ffmpegVideoThumbnail(ctx context.Context, path string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel, err := outgoingMediaContext(ctx, 20*time.Second)
+	if err != nil {
+		return nil, err
+	}
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
 		"-i", path, "-frames:v", "1", "-vf", "thumbnail=25,scale=320:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-")

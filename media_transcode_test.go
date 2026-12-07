@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func requireFFmpeg(t *testing.T) {
@@ -127,6 +129,77 @@ func TestPrepareVideo(t *testing.T) {
 	got, err = prepareOutgoingVideo(ctx, mp4, true)
 	if err != nil || got.Media != nil || got.Seconds != 1 {
 		t.Fatalf("h264 mp4 must be sent unchanged with metadata: %+v %v", got, err)
+	}
+}
+
+func TestPrepareVideoOddDimensions(t *testing.T) {
+	requireFFmpeg(t)
+	webm := generated(t, "odd.webm", "-f", "lavfi", "-i", "testsrc=duration=1:size=321x241:rate=10",
+		"-c:v", "libvpx-vp9", "-pix_fmt", "yuv444p", "-f", "webm")
+	got, err := prepareOutgoingVideo(context.Background(), webm, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Media == nil || !got.Converted {
+		t.Fatalf("odd-sized video was not converted: %+v", got)
+	}
+	defer got.Media.Close()
+	p, err := ffprobeMedia(context.Background(), got.Media.Path)
+	if err != nil || !isWhatsAppVideo(p) {
+		t.Fatalf("output is not mp4/h264/aac: %+v %v", p, err)
+	}
+	if got.Width != 320 || got.Height == 0 || got.Height%2 != 0 || got.Seconds != 1 {
+		t.Fatalf("expected even dimensions and preserved duration, got %+v", got)
+	}
+}
+
+func TestOutgoingMediaOperationsRespectCapacity(t *testing.T) {
+	// No FFmpeg installation is needed: none of these operations may launch a
+	// subprocess while all media permits are held, even for compatible media.
+	store, err := getMediaStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	media := testMedia(t, []byte("not media"))
+	for i := 0; i < cap(store.capacity); i++ {
+		release, err := store.acquire(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+	}
+	operations := []struct {
+		name string
+		run  func(context.Context) error
+	}{
+		{"probe", func(ctx context.Context) error {
+			_, err := ffprobeMedia(ctx, media.Path)
+			return err
+		}},
+		{"transcode", func(ctx context.Context) error {
+			out, err := ffmpegTranscode(ctx, media, "voice")
+			if out != nil {
+				out.Close()
+			}
+			return err
+		}},
+		{"waveform", func(ctx context.Context) error {
+			_, err := ffmpegWaveform(ctx, media.Path)
+			return err
+		}},
+		{"thumbnail", func(ctx context.Context) error {
+			_, err := ffmpegVideoThumbnail(ctx, media.Path)
+			return err
+		}},
+	}
+	for _, operation := range operations {
+		t.Run(operation.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			if err := operation.run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("operation bypassed occupied media capacity: %v", err)
+			}
+		})
 	}
 }
 
