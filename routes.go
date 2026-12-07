@@ -13,6 +13,34 @@ import (
 
 type Middleware = alice.Constructor
 
+func applyAccessLogMiddleware(c alice.Chain, routerLog zerolog.Logger) alice.Chain {
+	c = c.Append(hlog.NewHandler(routerLog))
+	c = c.Append(hlog.AccessHandler(func(r *http.Request, status, size int, duration time.Duration) {
+		hlog.FromRequest(r).Info().
+			Str("method", r.Method).
+			Str("url", redactTokenInURL(r.URL)).
+			Int("status", status).
+			Int("size", size).
+			Dur("duration", duration).
+			Str("userid", r.Context().Value("userinfo").(Values).Get("Id")).
+			Msg("Got API Request")
+	}))
+	c = c.Append(hlog.RemoteAddrHandler("ip"))
+	c = c.Append(hlog.UserAgentHandler("user_agent"))
+	c = c.Append(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ref := r.Referer(); ref != "" {
+				zerolog.Ctx(r.Context()).UpdateContext(func(c zerolog.Context) zerolog.Context {
+					return c.Str("referer", redactTokenInRawURL(ref))
+				})
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	c = c.Append(hlog.RequestIDHandler("req_id", "Request-Id"))
+	return c
+}
+
 func (s *server) routes() {
 
 	ex, err := os.Executable()
@@ -66,23 +94,7 @@ func (s *server) routes() {
 
 	c := alice.New()
 	c = c.Append(s.authalice)
-	c = c.Append(hlog.NewHandler(routerLog))
-
-	c = c.Append(hlog.AccessHandler(func(r *http.Request, status, size int, duration time.Duration) {
-		hlog.FromRequest(r).Info().
-			Str("method", r.Method).
-			Stringer("url", r.URL).
-			Int("status", status).
-			Int("size", size).
-			Dur("duration", duration).
-			Str("userid", r.Context().Value("userinfo").(Values).Get("Id")).
-			Msg("Got API Request")
-	}))
-
-	c = c.Append(hlog.RemoteAddrHandler("ip"))
-	c = c.Append(hlog.UserAgentHandler("user_agent"))
-	c = c.Append(hlog.RefererHandler("referer"))
-	c = c.Append(hlog.RequestIDHandler("req_id", "Request-Id"))
+	c = applyAccessLogMiddleware(c, routerLog)
 
 	s.router.Handle("/session/connect", c.Then(s.Connect())).Methods("POST")
 	s.router.Handle("/session/disconnect", c.Then(s.Disconnect())).Methods("POST")
