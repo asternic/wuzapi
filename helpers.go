@@ -223,10 +223,9 @@ func mergeMentionJIDs(explicit []string, text string) []string {
 	return out
 }
 
-var rawTokenParamRegex = regexp.MustCompile(`(?i)([?&]token=)[^&#]*`)
-
 // redactTokenInURL returns u as a string with any "token" query parameter
 // (case-insensitive, including repeated occurrences) replaced by REDACTED.
+// Malformed queries hide the entire URL because partial parsing can drop tokens.
 // Keeps ?token= query auth working without leaking credentials into logs (#316).
 func redactTokenInURL(u *url.URL) string {
 	if u == nil {
@@ -235,7 +234,10 @@ func redactTokenInURL(u *url.URL) string {
 	if u.RawQuery == "" {
 		return u.String()
 	}
-	q := u.Query()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "REDACTED"
+	}
 	redacted := false
 	for k := range q {
 		if strings.EqualFold(k, "token") {
@@ -252,7 +254,7 @@ func redactTokenInURL(u *url.URL) string {
 }
 
 // redactTokenInRawURL redacts ?token= from a raw URL string (such as the HTTP
-// Referer header sent by /login/?token=...).
+// Referer header sent by /login/?token=...). Unparseable URLs are hidden entirely.
 func redactTokenInRawURL(raw string) string {
 	if raw == "" {
 		return ""
@@ -260,7 +262,7 @@ func redactTokenInRawURL(raw string) string {
 	if parsed, err := url.Parse(raw); err == nil {
 		return redactTokenInURL(parsed)
 	}
-	return rawTokenParamRegex.ReplaceAllString(raw, "${1}REDACTED")
+	return "REDACTED"
 }
 
 func Find(slice []string, val string) bool {

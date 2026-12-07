@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -63,10 +64,66 @@ func TestRedactTokenInURL(t *testing.T) {
 		if strings.Contains(got, "secret-bad") {
 			t.Fatalf("token leaked in malformed URL: %q", got)
 		}
-		if !strings.Contains(got, "token=REDACTED") {
-			t.Errorf("expected token=REDACTED in %q", got)
+		if got != "REDACTED" {
+			t.Errorf("expected malformed URL to be hidden entirely, got %q", got)
 		}
 	})
+}
+
+func TestAccessLogRedactsMalformedURLs(t *testing.T) {
+	s := makeTestServer(t)
+	const querySecret = "malformed-query-token-316"
+	const refererSecret = "malformed-referer-token-316"
+	if _, err := s.db.Exec("INSERT INTO users (id, name, token) VALUES ('u-316-malformed', 'User316', $1)", querySecret); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { userinfocache.Delete(querySecret) })
+
+	cases := []struct {
+		name, requestURL, referer string
+	}{
+		{"referer-invalid-value", "/webhook", "https://example.com/login/?token=" + refererSecret + "%zz"},
+		{"referer-semicolon", "/webhook", "https://example.com/login/?token=" + refererSecret + ";tab=qr"},
+		{"referer-encoded-key-invalid-path", "/webhook", "https://example.com/%zz?to%6ben=" + refererSecret},
+		{"query-invalid-value", "/webhook?token=" + querySecret + "%zz", ""},
+		{"query-semicolon", "/webhook?token=" + querySecret + ";tab=qr", ""},
+		{"query-encoded-key-invalid-value", "/webhook?to%6ben=" + querySecret + "%zz", ""},
+		{"query-partially-parseable", "/webhook?token=" + querySecret + "&other=%zz", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			handler := applyAccessLogMiddleware(alice.New(s.authalice), zerolog.New(&logBuf)).Then(s.GetWebhook())
+			req := httptest.NewRequest(http.MethodGet, tc.requestURL, nil)
+			// Header auth lets malformed query strings reach the access logger.
+			req.Header.Set("token", querySecret)
+			req.Header.Set("Referer", tc.referer)
+			originalQuery := req.URL.RawQuery
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected auth to succeed, got %d: %s", rec.Code, rec.Body.String())
+			}
+			logged := logBuf.String()
+			if strings.Contains(logged, querySecret) || strings.Contains(logged, refererSecret) {
+				t.Fatalf("credential leaked into access log: %s", logged)
+			}
+			var entry map[string]interface{}
+			if err := json.Unmarshal(logBuf.Bytes(), &entry); err != nil {
+				t.Fatal(err)
+			}
+			field := "url"
+			if tc.referer != "" {
+				field = "referer"
+			}
+			if entry[field] != "REDACTED" {
+				t.Fatalf("expected malformed %s to be hidden entirely, got %v", field, entry[field])
+			}
+			if req.URL.RawQuery != originalQuery || req.Referer() != tc.referer {
+				t.Fatal("redaction modified the request")
+			}
+		})
+	}
 }
 
 func TestAccessLogRedactsQueryAndRefererToken(t *testing.T) {
