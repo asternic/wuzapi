@@ -430,85 +430,53 @@ func checkIfSubscribedToEvent(subscribedEvents []string, eventType string, userI
 
 // Connects to Whatsapp Websocket on server startup if last state was connected
 func (s *server) connectOnStartup() {
-	rows, err := s.db.Queryx("SELECT id,name,token,jid,webhook,events,proxy_url,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END AS s3_enabled,media_delivery,COALESCE(history, 0) as history,hmac_key FROM users WHERE connected=1")
-	if err != nil {
+	var users []struct {
+		ID    string `db:"id"`
+		Token string `db:"token"`
+	}
+	if err := s.db.Select(&users, "SELECT id,token FROM users WHERE connected=1"); err != nil {
 		log.Error().Err(err).Msg("DB Problem")
 		return
 	}
-	defer rows.Close()
-	for rows.Next() {
-		txtid := ""
-		token := ""
-		jid := ""
-		name := ""
-		webhook := ""
-		events := ""
-		proxy_url := ""
-		s3_enabled := ""
-		media_delivery := ""
-		var history int
-		var hmac_key []byte
-		err = rows.Scan(&txtid, &name, &token, &jid, &webhook, &events, &proxy_url, &s3_enabled, &media_delivery, &history, &hmac_key)
-		if err != nil {
-			log.Error().Err(err).Msg("DB Problem")
-			return
-		} else {
-			hmacKeyEncrypted := ""
-			if len(hmac_key) > 0 {
-				hmacKeyEncrypted = base64.StdEncoding.EncodeToString(hmac_key)
-			}
-
-			log.Info().Str("userid", txtid).Msg("Connect to Whatsapp on startup")
-			v := Values{map[string]string{
-				"Id":               txtid,
-				"Name":             name,
-				"Jid":              jid,
-				"Webhook":          webhook,
-				"Token":            token,
-				"Proxy":            proxy_url,
-				"Events":           events,
-				"S3Enabled":        s3_enabled,
-				"MediaDelivery":    media_delivery,
-				"History":          fmt.Sprintf("%d", history),
-				"HmacKeyEncrypted": hmacKeyEncrypted,
-			}}
-			userinfocache.Set(token, v, cache.NoExpiration)
-			// Gets and set subscription to webhook events
-			eventarray := strings.Split(events, ",")
-
-			var subscribedEvents []string
-			if len(eventarray) == 1 && eventarray[0] == "" {
-				subscribedEvents = []string{}
-			} else {
-				for _, arg := range eventarray {
-					if !Find(supportedEventTypes, arg) {
-						log.Warn().Str("Type", arg).Msg("Event type discarded")
-						continue
-					}
-					if !Find(subscribedEvents, arg) {
-						subscribedEvents = append(subscribedEvents, arg)
-					}
-				}
-
-			}
-			eventstring := strings.Join(subscribedEvents, ",")
-			log.Info().Str("events", eventstring).Str("jid", jid).Msg("Attempt to connect")
-			kill, _, err := s.prepareClientStart(txtid, false)
-			if err != nil {
-				log.Warn().Err(err).Str("user_id", txtid).Msg("Skipping startup reconnect")
-				continue
-			}
-			go s.startClient(txtid, jid, token, kill)
-
-			// Initialize S3 client if configured
-			go func(userID string) {
-				GetS3Manager().EnsureClientFromDB(userID)
-			}(txtid)
+	for _, user := range users {
+		info, found, err := s.cachedUserInfo(context.Background(), user.Token)
+		if err != nil || !found || info.Get("Id") != user.ID {
+			log.Warn().Err(err).Str("user_id", user.ID).Msg("Skipping unavailable startup user")
+			continue
 		}
-	}
-	err = rows.Err()
-	if err != nil {
-		log.Error().Err(err).Msg("DB Problem")
+		txtid, token, jid, events := info.Get("Id"), user.Token, info.Get("Jid"), info.Get("Events")
+		log.Info().Str("userid", txtid).Msg("Connect to Whatsapp on startup")
+		// Gets and set subscription to webhook events
+		eventarray := strings.Split(events, ",")
+
+		var subscribedEvents []string
+		if len(eventarray) == 1 && eventarray[0] == "" {
+			subscribedEvents = []string{}
+		} else {
+			for _, arg := range eventarray {
+				if !Find(supportedEventTypes, arg) {
+					log.Warn().Str("Type", arg).Msg("Event type discarded")
+					continue
+				}
+				if !Find(subscribedEvents, arg) {
+					subscribedEvents = append(subscribedEvents, arg)
+				}
+			}
+
+		}
+		eventstring := strings.Join(subscribedEvents, ",")
+		log.Info().Str("events", eventstring).Str("jid", jid).Msg("Attempt to connect")
+		kill, _, err := s.prepareClientStart(txtid, false)
+		if err != nil {
+			log.Warn().Err(err).Str("user_id", txtid).Msg("Skipping startup reconnect")
+			continue
+		}
+		go s.startClient(txtid, jid, token, kill)
+
+		// Initialize S3 client if configured
+		go func(userID string) {
+			GetS3Manager().EnsureClientFromDB(userID)
+		}(txtid)
 	}
 }
 
@@ -560,10 +528,7 @@ func (s *server) syncUserJID(userID, token, oldJID, newJID string) {
 		return
 	}
 	if token != "" {
-		if myuserinfo, found := userinfocache.Get(token); found {
-			v := updateUserInfo(myuserinfo, "Jid", newJID)
-			userinfocache.Set(token, v, cache.NoExpiration)
-		}
+		updateCachedUserInfo(token, map[string]string{"Jid": newJID})
 	}
 	log.Info().Str("user_id", userID).Str("old_jid", oldJID).Str("resolved_jid", newJID).Msg("Synced user jid from whatsmeow store")
 }
@@ -937,16 +902,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 // userinfo entry for token so QR refreshes, timeouts, and pairing completion do
 // not overwrite concurrent updates (such as Jid from PairSuccess or Webhook/Events).
 func updateCachedQRCode(token, qrCode string) bool {
-	if token == "" {
-		return false
-	}
-	current, found := userinfocache.Get(token)
-	if !found {
-		return false
-	}
-	v := updateUserInfo(current, "Qrcode", qrCode)
-	userinfocache.Set(token, v, cache.NoExpiration)
-	return true
+	return updateCachedUserInfo(token, map[string]string{"Qrcode": qrCode})
 }
 
 func (mycli *MyClient) sendAutomaticPresence() {
@@ -1009,9 +965,8 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			query := mycli.db.Rebind(`UPDATE users SET jid=?, device_jid=? WHERE id=?`)
 			if _, err := mycli.db.Exec(query, connectedJID, mycli.WAClient.Store.ID.String(), mycli.userID); err != nil {
 				log.Warn().Err(err).Str("user_id", mycli.userID).Msg("Failed to persist JID on connect")
-			} else if myuserinfo, found := userinfocache.Get(mycli.token); found {
-				v := updateUserInfo(myuserinfo, "Jid", connectedJID)
-				userinfocache.Set(mycli.token, v, cache.NoExpiration)
+			} else {
+				updateCachedUserInfo(mycli.token, map[string]string{"Jid": connectedJID})
 			}
 		}
 	case *events.PairSuccess:
@@ -1036,8 +991,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		} else {
 			txtid = myuserinfo.(Values).Get("Id")
 			token := myuserinfo.(Values).Get("Token")
-			v := updateUserInfo(myuserinfo, "Jid", jidStr)
-			userinfocache.Set(token, v, cache.NoExpiration)
+			updateCachedUserInfo(token, map[string]string{"Jid": jidStr})
 			log.Info().Str("jid", jidStr).Str("userid", txtid).Msg("User information set")
 		}
 
