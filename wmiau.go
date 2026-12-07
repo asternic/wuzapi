@@ -760,6 +760,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 			}
 
 			myuserinfo, found := userinfocache.Get(token)
+			paired := false
 
 			for {
 				evt, ok := receiveSessionQR(ctx, qrChan)
@@ -820,6 +821,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					log.Warn().Msg("QR timeout killing channel")
 					signalKill(userID)
 				} else if evt.Event == "success" {
+					paired = true
 					log.Info().Msg("QR pairing ok!")
 					// Clear QR code after pairing
 					sqlStmt := `UPDATE users SET qrcode='', connected=1 WHERE id=$1`
@@ -880,6 +882,17 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 				} else {
 					log.Info().Str("event", evt.Event).Msg("Login event")
 				}
+			}
+
+			// The QR channel closed. Whatsmeow closes it on every final event,
+			// but only a QR timeout signals the kill channel above. After a
+			// pairing error (or another final event without a login), this
+			// goroutine would otherwise wait on ctx forever with a dead socket,
+			// and every later /session/connect gets errSessionActive until an
+			// explicit disconnect or a restart.
+			if qrPairingFailed(paired, client) {
+				log.Warn().Str("userid", userID).Msg("QR pairing ended without login, stopping session")
+				return
 			}
 		}
 
