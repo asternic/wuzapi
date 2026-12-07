@@ -840,6 +840,12 @@ func (s *server) resolveSessionJID(ctx context.Context, txtid string, waClient *
 
 // PasskeyResponse receives a WebAuthn response from the frontend and sends it to WhatsApp
 func (s *server) PasskeyResponse() http.HandlerFunc {
+	return s.passkeyResponseHandler(func(ctx context.Context, client *whatsmeow.Client, resp *types.WebAuthnResponse) error {
+		return client.SendPasskeyResponse(ctx, resp)
+	})
+}
+
+func (s *server) passkeyResponseHandler(send func(context.Context, *whatsmeow.Client, *types.WebAuthnResponse) error) http.HandlerFunc {
 	type passkeyResponseStruct struct {
 		Response *types.WebAuthnResponse `json:"response"`
 	}
@@ -877,7 +883,7 @@ func (s *server) PasskeyResponse() http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		err = state.Client.SendPasskeyResponse(ctx, t.Response)
+		err = send(ctx, state.Client, t.Response)
 		if err != nil {
 			log.Error().Err(err).Str("userID", txtid).Msg("Failed to send passkey response")
 			s.Respond(w, r, http.StatusInternalServerError, err)
@@ -885,7 +891,7 @@ func (s *server) PasskeyResponse() http.HandlerFunc {
 		}
 
 		log.Info().Str("userID", txtid).Msg("Passkey response sent successfully")
-		s.Respond(w, r, http.StatusOK, map[string]interface{}{"status": "passkey_response_sent"})
+		s.Respond(w, r, http.StatusOK, `{"status":"passkey_response_sent"}`)
 	}
 }
 
@@ -894,6 +900,12 @@ func (s *server) PasskeyResponse() http.HandlerFunc {
 // confirmation step does not require exclusive ownership of the state — the
 // state is only removed after a successful SendPasskeyConfirmation call.
 func (s *server) PasskeyConfirm() http.HandlerFunc {
+	return s.passkeyConfirmHandler(func(ctx context.Context, client *whatsmeow.Client) error {
+		return client.SendPasskeyConfirmation(ctx)
+	})
+}
+
+func (s *server) passkeyConfirmHandler(send func(context.Context, *whatsmeow.Client) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
@@ -906,7 +918,7 @@ func (s *server) PasskeyConfirm() http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		err := state.Client.SendPasskeyConfirmation(ctx)
+		err := send(ctx, state.Client)
 		if err != nil {
 			log.Error().Err(err).Str("userID", txtid).Msg("Failed to send passkey confirmation")
 			s.Respond(w, r, http.StatusInternalServerError, err)
@@ -917,7 +929,7 @@ func (s *server) PasskeyConfirm() http.HandlerFunc {
 		deletePendingPasskey(txtid)
 
 		log.Info().Str("userID", txtid).Msg("Passkey confirmation sent successfully")
-		s.Respond(w, r, http.StatusOK, map[string]interface{}{"status": "passkey_confirmed"})
+		s.Respond(w, r, http.StatusOK, `{"status":"passkey_confirmed"}`)
 	}
 }
 
@@ -1248,6 +1260,7 @@ func (s *server) SendAudio() http.HandlerFunc {
 		Id            string
 		PTT           *bool  `json:"ptt,omitempty"`
 		MimeType      string `json:"mimetype,omitempty"`
+		Convert       *bool  `json:"convert,omitempty"` // default true; false sends the bytes unchanged
 		Seconds       uint32
 		Waveform      []byte
 		ContextInfo   waE2E.ContextInfo
@@ -1339,6 +1352,24 @@ func (s *server) SendAudio() http.HandlerFunc {
 			} else {
 				mime = "audio/mpeg"
 			}
+		}
+
+		// convert browser recordings (WebM, MP4/AAC...) to Ogg/Opus and fill
+		// duration/waveform so voice notes play and look native on phones.
+		prepared, err := prepareOutgoingAudio(r.Context(), media, ptt, t.Convert == nil || *t.Convert)
+		if err != nil {
+			s.Respond(w, r, http.StatusUnprocessableEntity, err)
+			return
+		}
+		if prepared.Media != nil {
+			defer prepared.Media.Close()
+			media, mime = prepared.Media, prepared.Mime
+		}
+		if t.Seconds == 0 {
+			t.Seconds = prepared.Seconds
+		}
+		if len(t.Waveform) == 0 {
+			t.Waveform = prepared.Waveform
 		}
 
 		uploaded, err = uploadMedia(r.Context(), client, media, whatsmeow.MediaAudio)
@@ -1784,6 +1815,7 @@ func (s *server) SendVideo() http.HandlerFunc {
 		Id            string
 		JPEGThumbnail []byte
 		MimeType      string
+		Convert       *bool `json:"convert,omitempty"` // default true; false sends the bytes unchanged
 		ContextInfo   waE2E.ContextInfo
 		MentionAll    bool
 		QuotedMessage *waE2E.Message `json:"QuotedMessage,omitempty"`
@@ -1852,6 +1884,22 @@ func (s *server) SendVideo() http.HandlerFunc {
 			return
 		}
 
+		// WebM/MOV/HEVC from browsers and iPhones become MP4 (H.264/AAC).
+		prepared, err := prepareOutgoingVideo(r.Context(), media, t.Convert == nil || *t.Convert)
+		if err != nil {
+			s.Respond(w, r, http.StatusUnprocessableEntity, err)
+			return
+		}
+		if prepared.Media != nil {
+			defer prepared.Media.Close()
+			media, sniffed, t.MimeType = prepared.Media, videoMime, ""
+		}
+		if len(t.JPEGThumbnail) == 0 && prepared.Seconds > 0 {
+			if thumb, err := videoThumbnail(r.Context(), media.Path); err == nil {
+				t.JPEGThumbnail = thumb
+			}
+		}
+
 		uploaded, err = uploadMedia(r.Context(), clientManager.GetWhatsmeowClient(txtid), media, whatsmeow.MediaVideo)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("failed to upload file: %v", err)))
@@ -1874,6 +1922,12 @@ func (s *server) SendVideo() http.HandlerFunc {
 			FileLength:    proto.Uint64(uint64(media.Size)),
 			JPEGThumbnail: t.JPEGThumbnail,
 		}}
+		if prepared.Seconds > 0 {
+			msg.VideoMessage.Seconds = proto.Uint32(prepared.Seconds)
+		}
+		if prepared.Width > 0 && prepared.Height > 0 {
+			msg.VideoMessage.Width, msg.VideoMessage.Height = proto.Uint32(prepared.Width), proto.Uint32(prepared.Height)
+		}
 
 		if t.ContextInfo.StanzaID != nil {
 			var qm *waE2E.Message
@@ -2219,7 +2273,7 @@ func (s *server) SendButtons() http.HandlerFunc {
 	}
 
 	type sendButtonsStruct struct {
-		Envelope string `json:"Envelope,omitempty"`
+		Envelope      string            `json:"Envelope,omitempty"`
 		Phone         string            `json:"Phone"`
 		Body          string            `json:"Body"`
 		Text          string            `json:"text"`
@@ -6737,20 +6791,23 @@ func (s *server) Respond(w http.ResponseWriter, r *http.Request, status int, dat
 	if err, ok := data.(error); ok {
 		dataenvelope["error"] = err.Error()
 		dataenvelope["success"] = false
-	} else {
+	} else if str, ok := data.(string); ok {
 		// Try to unmarshal into a map first
 		var mydata map[string]interface{}
-		if err := json.Unmarshal([]byte(data.(string)), &mydata); err == nil {
+		if err := json.Unmarshal([]byte(str), &mydata); err == nil {
 			dataenvelope["data"] = mydata
 		} else {
 			// If unmarshaling into a map fails, try as a slice
 			var mySlice []interface{}
-			if err := json.Unmarshal([]byte(data.(string)), &mySlice); err == nil {
+			if err := json.Unmarshal([]byte(str), &mySlice); err == nil {
 				dataenvelope["data"] = mySlice
 			} else {
 				log.Error().Str("error", fmt.Sprintf("%v", err)).Msg("error unmarshalling JSON")
 			}
 		}
+		dataenvelope["success"] = true
+	} else {
+		dataenvelope["data"] = data
 		dataenvelope["success"] = true
 	}
 
@@ -6835,6 +6892,9 @@ func validateMessageFields(ctx context.Context, client *whatsmeow.Client, phone 
 	recipient, err := resolveMessageRecipient(ctx, lidStore, phone)
 	if err != nil {
 		return types.EmptyJID, err
+	}
+	if client != nil && client.IsConnected() && !strings.ContainsRune(phone, '@') {
+		recipient = resolveBrazilianNumber(ctx, client.IsOnWhatsApp, recipient)
 	}
 
 	if stanzaid != nil {
@@ -8211,5 +8271,17 @@ func (s *server) publishSentMessageEvent(token, userID, txtid string, recipient 
 	}
 
 	// Publish directly to RabbitMQ (bypassing subscription check for sent messages)
-	go sendToGlobalRabbit(jsonData, token, userID)
+	go publishEventToRabbit(jsonData, token, userID)
+
+	// Deliver the same message to the user's webhook as a SendMessage event.
+	// Opt-in: only users subscribed to SendMessage (or All) receive it, so the
+	// existing Message consumers do not see API sends as received messages.
+	if mycli := clientManager.GetMyClient(userID); mycli != nil {
+		hookmap := map[string]interface{}{
+			"type":   "SendMessage",
+			"event":  messageEvent,
+			"source": "api",
+		}
+		safeGo("sendSendMessageEvent", func() { sendEventWithWebHook(mycli, hookmap, "") })
+	}
 }
