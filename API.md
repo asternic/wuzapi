@@ -1011,6 +1011,16 @@ session's `token`:
 ```
 
 
+## Send Raw Message
+
+Endpoint: _/chat/send/raw_ (POST; user token required). Stdio method: `chat.send.raw`.
+
+Send a WhatsApp protobuf message as JSON. Experimental: unknown protobuf fields and empty messages are rejected. Internal protocolMessage, senderKeyDistributionMessage, fastRatchetKeySenderKeyDistributionMessage, and deviceSentMessage fields are rejected at any nesting level; use dedicated API operations for edits and revokes. Other recognized protobuf content is passed through without type-specific validation; WhatsApp acceptance and rendering are not guaranteed. Successful sends are saved when history is enabled and publish the standard sent-message event to RabbitMQ when configured.
+
+`Phone` (required destination), `Message` (required protobuf JSON object), and `Id` (optional message ID).
+
+A successful response contains `Details`, `Id`, and `Timestamp`.
+
 ## Send Text Message
 
 Sends a text message or reply. For replies, ContextInfo data should be completed with the StanzaID (ID of the message we are replying to), and Participant (user JID we are replying to). If ID is 
@@ -2544,3 +2554,9 @@ Passwords are encrypted using `WUZAPI_GLOBAL_ENCRYPTION_KEY`. Configure a stable
 32-byte key before saving credentials so they can be decrypted after a restart.
 These credentials authenticate INVITEs from WuzAPI to the PBX. The separate
 `allowOutbound` permission for PBX-to-WuzAPI calls still authorizes by source IP.
+
+## Brazilian ninth digit
+
+Many Brazilian mobile accounts still live under the 12-digit number (55 + area code + 8 digits) while systems store the 13-digit form with the extra 9, or the reverse. Sending to the wrong form fails ("no LID found") or goes nowhere.
+
+For bare Brazilian mobile numbers (`55` + area code + 8 or 9 digits starting with 6-9) that are not already mapped to a LID, send endpoints ask WhatsApp which form exists and send to it. WhatsApp currently answers with the account's LID, which is then used as the recipient. Answers are cached for 24 hours (30 minutes when neither form exists). If WhatsApp cannot answer, the number is used as given. Explicit JIDs (`...@s.whatsapp.net`, `...@lid`) are never changed.
