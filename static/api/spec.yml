@@ -1859,28 +1859,6 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
-  /chat/send/template:
-    post:
-      tags:
-        - Chat 
-      summary: Sends a template message 
-      description: Sends a template message, that can contain quick reply buttons, url buttons and call buttons
-      security:
-        - ApiKeyAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/definitions/MessageTemplate'
-
-      responses:
-        200:
-          description: Response
-          content:
-            application/json:
-              schema:
-                example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
   /chat/send/video:
     post:
       tags:
