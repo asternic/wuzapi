@@ -840,6 +840,12 @@ func (s *server) resolveSessionJID(ctx context.Context, txtid string, waClient *
 
 // PasskeyResponse receives a WebAuthn response from the frontend and sends it to WhatsApp
 func (s *server) PasskeyResponse() http.HandlerFunc {
+	return s.passkeyResponseHandler(func(ctx context.Context, client *whatsmeow.Client, resp *types.WebAuthnResponse) error {
+		return client.SendPasskeyResponse(ctx, resp)
+	})
+}
+
+func (s *server) passkeyResponseHandler(send func(context.Context, *whatsmeow.Client, *types.WebAuthnResponse) error) http.HandlerFunc {
 	type passkeyResponseStruct struct {
 		Response *types.WebAuthnResponse `json:"response"`
 	}
@@ -877,7 +883,7 @@ func (s *server) PasskeyResponse() http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		err = state.Client.SendPasskeyResponse(ctx, t.Response)
+		err = send(ctx, state.Client, t.Response)
 		if err != nil {
 			log.Error().Err(err).Str("userID", txtid).Msg("Failed to send passkey response")
 			s.Respond(w, r, http.StatusInternalServerError, err)
@@ -885,7 +891,7 @@ func (s *server) PasskeyResponse() http.HandlerFunc {
 		}
 
 		log.Info().Str("userID", txtid).Msg("Passkey response sent successfully")
-		s.Respond(w, r, http.StatusOK, map[string]interface{}{"status": "passkey_response_sent"})
+		s.Respond(w, r, http.StatusOK, `{"status":"passkey_response_sent"}`)
 	}
 }
 
@@ -894,6 +900,12 @@ func (s *server) PasskeyResponse() http.HandlerFunc {
 // confirmation step does not require exclusive ownership of the state — the
 // state is only removed after a successful SendPasskeyConfirmation call.
 func (s *server) PasskeyConfirm() http.HandlerFunc {
+	return s.passkeyConfirmHandler(func(ctx context.Context, client *whatsmeow.Client) error {
+		return client.SendPasskeyConfirmation(ctx)
+	})
+}
+
+func (s *server) passkeyConfirmHandler(send func(context.Context, *whatsmeow.Client) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
@@ -906,7 +918,7 @@ func (s *server) PasskeyConfirm() http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		err := state.Client.SendPasskeyConfirmation(ctx)
+		err := send(ctx, state.Client)
 		if err != nil {
 			log.Error().Err(err).Str("userID", txtid).Msg("Failed to send passkey confirmation")
 			s.Respond(w, r, http.StatusInternalServerError, err)
@@ -917,7 +929,7 @@ func (s *server) PasskeyConfirm() http.HandlerFunc {
 		deletePendingPasskey(txtid)
 
 		log.Info().Str("userID", txtid).Msg("Passkey confirmation sent successfully")
-		s.Respond(w, r, http.StatusOK, map[string]interface{}{"status": "passkey_confirmed"})
+		s.Respond(w, r, http.StatusOK, `{"status":"passkey_confirmed"}`)
 	}
 }
 
@@ -6737,20 +6749,23 @@ func (s *server) Respond(w http.ResponseWriter, r *http.Request, status int, dat
 	if err, ok := data.(error); ok {
 		dataenvelope["error"] = err.Error()
 		dataenvelope["success"] = false
-	} else {
+	} else if str, ok := data.(string); ok {
 		// Try to unmarshal into a map first
 		var mydata map[string]interface{}
-		if err := json.Unmarshal([]byte(data.(string)), &mydata); err == nil {
+		if err := json.Unmarshal([]byte(str), &mydata); err == nil {
 			dataenvelope["data"] = mydata
 		} else {
 			// If unmarshaling into a map fails, try as a slice
 			var mySlice []interface{}
-			if err := json.Unmarshal([]byte(data.(string)), &mySlice); err == nil {
+			if err := json.Unmarshal([]byte(str), &mySlice); err == nil {
 				dataenvelope["data"] = mySlice
 			} else {
 				log.Error().Str("error", fmt.Sprintf("%v", err)).Msg("error unmarshalling JSON")
 			}
 		}
+		dataenvelope["success"] = true
+	} else {
+		dataenvelope["data"] = data
 		dataenvelope["success"] = true
 	}
 
@@ -6835,6 +6850,9 @@ func validateMessageFields(ctx context.Context, client *whatsmeow.Client, phone 
 	recipient, err := resolveMessageRecipient(ctx, lidStore, phone)
 	if err != nil {
 		return types.EmptyJID, err
+	}
+	if client != nil && client.IsConnected() && !strings.ContainsRune(phone, '@') {
+		recipient = resolveBrazilianNumber(ctx, client.IsOnWhatsApp, recipient)
 	}
 
 	if stanzaid != nil {
