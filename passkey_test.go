@@ -514,3 +514,70 @@ func TestDeletePendingPasskeyForClient(t *testing.T) {
 		t.Fatal("expected no passkey request for pc-3")
 	}
 }
+
+func TestPasskeyResponseAndConfirmSuccessReturnJSONWithoutPanic(t *testing.T) {
+	resetPasskeyMap(t)
+	s := &server{}
+	dummyClient := &whatsmeow.Client{}
+
+	t.Run("PasskeyResponse success", func(t *testing.T) {
+		storePendingPasskey("pk-ok-1", &PendingPasskeyState{
+			Request: &events.PairPasskeyRequest{},
+			Client:  dummyClient,
+		})
+		handler := s.passkeyResponseHandler(func(ctx context.Context, client *whatsmeow.Client, resp *types.WebAuthnResponse) error {
+			if client != dummyClient || resp == nil {
+				t.Fatal("unexpected client or response")
+			}
+			return nil
+		})
+		req := httptest.NewRequest(http.MethodPost, "/session/passkey-response", strings.NewReader(`{"response":{}}`))
+		req = injectUserInfo(req, "pk-ok-1")
+		w := httptest.NewRecorder()
+		handler(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+		}
+		resp := parseResponse(t, w)
+		if resp["success"] != true {
+			t.Fatalf("expected success=true, got %v", resp)
+		}
+		data, _ := resp["data"].(map[string]interface{})
+		if data["status"] != "passkey_response_sent" {
+			t.Fatalf("unexpected data: %#v", resp["data"])
+		}
+	})
+
+	t.Run("PasskeyConfirm success", func(t *testing.T) {
+		storePendingPasskey("pk-ok-2", &PendingPasskeyState{
+			Request: &events.PairPasskeyRequest{},
+			Client:  dummyClient,
+		})
+		handler := s.passkeyConfirmHandler(func(ctx context.Context, client *whatsmeow.Client) error {
+			if client != dummyClient {
+				t.Fatal("unexpected client")
+			}
+			return nil
+		})
+		req := httptest.NewRequest(http.MethodPost, "/session/passkey-confirm", nil)
+		req = injectUserInfo(req, "pk-ok-2")
+		w := httptest.NewRecorder()
+		handler(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+		}
+		resp := parseResponse(t, w)
+		if resp["success"] != true {
+			t.Fatalf("expected success=true, got %v", resp)
+		}
+		data, _ := resp["data"].(map[string]interface{})
+		if data["status"] != "passkey_confirmed" {
+			t.Fatalf("unexpected data: %#v", resp["data"])
+		}
+		if peekPendingPasskey("pk-ok-2") != nil {
+			t.Fatal("expected pending passkey state to be cleared after confirm")
+		}
+	})
+}
