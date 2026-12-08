@@ -23,7 +23,6 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/nfnt/resize"
-	"github.com/patrickmn/go-cache"
 	"github.com/rs/zerolog/log"
 	"github.com/vincent-petithory/dataurl"
 	"go.mau.fi/whatsmeow"
@@ -140,78 +139,20 @@ func (s *server) authadmin(next http.Handler) http.Handler {
 
 func (s *server) authalice(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-
-		var ctx context.Context
-		txtid := ""
-		name := ""
-		webhook := ""
-		jid := ""
-		events := ""
-		proxy_url := ""
-		qrcode := ""
-		var hasHmac bool
-
-		// Get token from headers or uri parameters
 		token := r.Header.Get("token")
 		if token == "" {
 			token = strings.Join(r.URL.Query()["token"], "")
 		}
-
-		myuserinfo, found := userinfocache.Get(token)
-		if !found {
-			log.Info().Msg("Looking for user information in DB")
-			// Checks DB from matching user and store user values in context
-			rows, err := s.db.Query("SELECT id,name,webhook,jid,events,proxy_url,qrcode,history,hmac_key IS NOT NULL AND length(hmac_key) > 0,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END,COALESCE(media_delivery, 'base64') FROM users WHERE token=$1 LIMIT 1", token)
-			if err != nil {
-				s.Respond(w, r, http.StatusInternalServerError, err)
-				return
-			}
-			defer rows.Close()
-			var history sql.NullInt64
-			var s3Enabled, mediaDelivery string
-			for rows.Next() {
-				err = rows.Scan(&txtid, &name, &webhook, &jid, &events, &proxy_url, &qrcode, &history, &hasHmac, &s3Enabled, &mediaDelivery)
-				if err != nil {
-					s.Respond(w, r, http.StatusInternalServerError, err)
-					return
-				}
-				historyStr := "0"
-				if history.Valid {
-					historyStr = fmt.Sprintf("%d", history.Int64)
-				}
-
-				// Debug logging for history value
-				log.Debug().Str("userId", txtid).Bool("historyValid", history.Valid).Int64("historyValue", history.Int64).Str("historyStr", historyStr).Msg("User authentication - history debug")
-
-				v := Values{map[string]string{
-					"Id":            txtid,
-					"Name":          name,
-					"Jid":           jid,
-					"Webhook":       webhook,
-					"Token":         token,
-					"Proxy":         proxy_url,
-					"Events":        events,
-					"Qrcode":        qrcode,
-					"History":       historyStr,
-					"HasHmac":       strconv.FormatBool(hasHmac),
-					"S3Enabled":     s3Enabled,
-					"MediaDelivery": mediaDelivery,
-				}}
-
-				userinfocache.Set(token, v, cache.NoExpiration)
-				log.Info().Str("name", name).Msg("User info name from DB")
-				ctx = context.WithValue(r.Context(), "userinfo", v)
-			}
-		} else {
-			ctx = context.WithValue(r.Context(), "userinfo", myuserinfo)
-			log.Info().Str("name", myuserinfo.(Values).Get("name")).Msg("User info name from Cache")
-			txtid = myuserinfo.(Values).Get("Id")
+		info, found, err := s.cachedUserInfo(r.Context(), token)
+		if err != nil {
+			s.Respond(w, r, http.StatusInternalServerError, err)
+			return
 		}
-
-		if txtid == "" {
+		if !found || info.Get("Id") == "" {
 			s.Respond(w, r, http.StatusUnauthorized, errors.New("unauthorized"))
 			return
 		}
+		ctx := context.WithValue(r.Context(), "userinfo", info)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -272,8 +213,7 @@ func (s *server) Connect() http.HandlerFunc {
 		if err := s.db.QueryRow("SELECT jid FROM users WHERE id = $1", txtid).Scan(&dbJid); err == nil && dbJid != "" {
 			jid = dbJid
 			if jid != userInfo.Get("Jid") {
-				v := updateUserInfo(userInfo, "Jid", jid)
-				userinfocache.Set(token, v, cache.NoExpiration)
+				updateCachedUserInfo(token, map[string]string{"Jid": jid})
 			}
 		}
 
@@ -305,8 +245,7 @@ func (s *server) Connect() http.HandlerFunc {
 				log.Warn().Msg("Could not set events in users table")
 			} else {
 				log.Info().Str("events", eventstring).Msg("Setting subscribed events")
-				v := updateUserInfo(r.Context().Value("userinfo"), "Events", eventstring)
-				userinfocache.Set(token, v, cache.NoExpiration)
+				updateCachedUserInfo(token, map[string]string{"Events": eventstring})
 			}
 		} else {
 			log.Info().Str("events", eventstring).Msg("Preserving existing subscribed events")
@@ -390,8 +329,7 @@ func (s *server) Disconnect() http.HandlerFunc {
 			} else {
 				log.Info().Str("txtid", txtid).Bool("clearedEvents", clearEvents).Msg("Update DB on disconnection")
 				if clearEvents {
-					v := updateUserInfo(r.Context().Value("userinfo"), "Events", "")
-					userinfocache.Set(token, v, cache.NoExpiration)
+					updateCachedUserInfo(token, map[string]string{"Events": ""})
 				}
 			}
 
@@ -474,9 +412,7 @@ func (s *server) DeleteWebhook() http.HandlerFunc {
 		}
 
 		// Update the user info cache
-		v := updateUserInfo(r.Context().Value("userinfo"), "Webhook", "")
-		v = updateUserInfo(v, "Events", "")
-		userinfocache.Set(token, v, cache.NoExpiration)
+		updateCachedUserInfo(token, map[string]string{"Webhook": "", "Events": ""})
 
 		response := map[string]interface{}{"Details": "Webhook and events deleted successfully"}
 		responseJson, err := json.Marshal(response)
@@ -546,9 +482,11 @@ func (s *server) UpdateWebhook() http.HandlerFunc {
 			return
 		}
 
-		v := updateUserInfo(r.Context().Value("userinfo"), "Webhook", webhook)
-		v = updateUserInfo(v, "Events", eventstring)
-		userinfocache.Set(token, v, cache.NoExpiration)
+		fields := map[string]string{"Webhook": webhook}
+		if len(t.Events) > 0 {
+			fields["Events"] = eventstring
+		}
+		updateCachedUserInfo(token, fields)
 
 		response := map[string]interface{}{"webhook": webhook, "events": validEvents, "active": t.Active}
 		responseJson, err := json.Marshal(response)
@@ -614,9 +552,11 @@ func (s *server) SetWebhook() http.HandlerFunc {
 			return
 		}
 
-		v := updateUserInfo(r.Context().Value("userinfo"), "Webhook", webhook)
-		v = updateUserInfo(v, "Events", eventstring)
-		userinfocache.Set(token, v, cache.NoExpiration)
+		fields := map[string]string{"Webhook": webhook}
+		if len(t.Events) > 0 {
+			fields["Events"] = eventstring
+		}
+		updateCachedUserInfo(token, fields)
 
 		response := map[string]interface{}{"webhook": webhook}
 		responseJson, err := json.Marshal(response)
@@ -818,8 +758,7 @@ func (s *server) resolveSessionJID(ctx context.Context, txtid string, waClient *
 			if resolved != userInfo.Get("Jid") {
 				token := userInfo.Get("Token")
 				if token != "" {
-					v := updateUserInfo(userInfo, "Jid", resolved)
-					userinfocache.Set(token, v, cache.NoExpiration)
+					updateCachedUserInfo(token, map[string]string{"Jid": resolved})
 				}
 				query := s.db.Rebind("UPDATE users SET jid=? WHERE id=?")
 				if _, err := s.db.Exec(query, resolved, txtid); err != nil {
@@ -6520,48 +6459,37 @@ func (s *server) EditUser() http.HandlerFunc {
 			}
 		}
 
-		// Update userinfo cache for any modified fields
-		// First, get the current user token to find the cache entry
-		var currentToken string
-		err := s.db.Get(&currentToken, "SELECT token FROM users WHERE id = $1", userID)
-		if err != nil {
-			log.Error().Err(err).Str("userID", userID).Msg("Failed to get user token for cache update")
+		if user.Token != "" {
+			invalidateCachedUserInfo(userID)
 		} else {
-			// Get current cached userinfo if it exists
-			if cachedUserInfo, found := userinfocache.Get(currentToken); found {
-				updatedUserInfo := cachedUserInfo.(Values)
-
-				// Update cache fields that were modified
+			var currentToken string
+			if err := s.db.Get(&currentToken, "SELECT token FROM users WHERE id = $1", userID); err != nil {
+				log.Error().Err(err).Str("userID", userID).Msg("Failed to find cache entry after edit")
+			} else {
+				fields := map[string]string{}
 				if user.Name != "" {
-					updatedUserInfo = updateUserInfo(updatedUserInfo, "Name", user.Name).(Values)
-				}
-				if user.Token != "" {
-					// If token changed, we need to update the cache key
-					updatedUserInfo = updateUserInfo(updatedUserInfo, "Token", user.Token).(Values)
-					// Remove old cache entry and add new one with new token
-					userinfocache.Delete(currentToken)
-					currentToken = user.Token
+					fields["Name"] = user.Name
 				}
 				if user.Webhook != "" {
-					updatedUserInfo = updateUserInfo(updatedUserInfo, "Webhook", user.Webhook).(Values)
+					fields["Webhook"] = user.Webhook
 				}
 				if user.Events != "" {
-					updatedUserInfo = updateUserInfo(updatedUserInfo, "Events", user.Events).(Values)
+					fields["Events"] = user.Events
 				}
 				if user.History != 0 {
-					updatedUserInfo = updateUserInfo(updatedUserInfo, "History", strconv.Itoa(user.History)).(Values)
+					fields["History"] = strconv.Itoa(user.History)
 				}
 				if user.ProxyConfig != nil {
+					fields["Proxy"] = ""
 					if user.ProxyConfig.Enabled {
-						updatedUserInfo = updateUserInfo(updatedUserInfo, "Proxy", user.ProxyConfig.ProxyURL).(Values)
-					} else {
-						updatedUserInfo = updateUserInfo(updatedUserInfo, "Proxy", "").(Values)
+						fields["Proxy"] = user.ProxyConfig.ProxyURL
 					}
 				}
-
-				// Update the cache
-				userinfocache.Set(currentToken, updatedUserInfo, cache.NoExpiration)
-				log.Info().Str("userID", userID).Msg("User info cache updated after edit")
+				if user.S3Config != nil {
+					fields["S3Enabled"] = strconv.FormatBool(user.S3Config.Enabled)
+					fields["MediaDelivery"] = user.S3Config.MediaDelivery
+				}
+				updateCachedUserInfo(currentToken, fields)
 			}
 		}
 
@@ -6611,6 +6539,7 @@ func (s *server) DeleteUser() http.HandlerFunc {
 			})
 			return
 		}
+		invalidateCachedUserInfo(userID)
 		s.respondWithJSON(w, http.StatusOK, map[string]interface{}{
 			"code":    http.StatusOK,
 			"data":    map[string]string{"id": userID},
@@ -6677,8 +6606,8 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 		defer releaseSessionDeletion(id)
 
 		// Get user info before deletion
-		var uname, jid, token string
-		err = s.db.QueryRow("SELECT name, jid, token FROM users WHERE id = $1", id).Scan(&uname, &jid, &token)
+		var uname, jid string
+		err = s.db.QueryRow("SELECT name, jid FROM users WHERE id = $1", id).Scan(&uname, &jid)
 		if err != nil {
 			log.Error().Err(err).Str("id", id).Msg("problem retrieving user information")
 			// Continue anyway since we have the ID
@@ -6743,7 +6672,7 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 		clientManager.DeleteWhatsmeowClient(id)
 		clientManager.DeleteMyClient(id)
 		clientManager.DeleteHTTPClient(id)
-		userinfocache.Delete(token)
+		invalidateCachedUserInfo(id)
 		signalKill(id)
 
 		// 5. Remove media files
@@ -6945,10 +6874,7 @@ func (s *server) SetHistory() http.HandlerFunc {
 			return
 		}
 		if config.History != nil {
-			if cached, found := userinfocache.Get(info.Get("Token")); found {
-				updated := updateUserInfo(cached, "History", strconv.Itoa(*config.History))
-				userinfocache.Set(info.Get("Token"), updated, cache.NoExpiration)
-			}
+			updateCachedUserInfo(info.Get("Token"), map[string]string{"History": strconv.Itoa(*config.History)})
 		}
 		var saved struct {
 			History int `db:"history" json:"History"`
@@ -7015,13 +6941,7 @@ func (s *server) SetProxy() http.HandlerFunc {
 			}
 
 			token := r.Context().Value("userinfo").(Values).Get("Token")
-			if cachedUserInfo, found := userinfocache.Get(token); found {
-				updatedUserInfo := cachedUserInfo.(Values)
-				// Update proxy in cache
-				updatedUserInfo = updateUserInfo(updatedUserInfo, "Proxy", "").(Values)
-				userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
-				log.Info().Str("userID", txtid).Msg("User info cache updated with Proxy configuration")
-			}
+			updateCachedUserInfo(token, map[string]string{"Proxy": ""})
 
 			response := map[string]interface{}{"Details": "Proxy disabled successfully"}
 			responseJson, err := json.Marshal(response)
@@ -7057,13 +6977,7 @@ func (s *server) SetProxy() http.HandlerFunc {
 		}
 
 		token := r.Context().Value("userinfo").(Values).Get("Token")
-		if cachedUserInfo, found := userinfocache.Get(token); found {
-			updatedUserInfo := cachedUserInfo.(Values)
-			// Update proxy in cache
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "Proxy", t.ProxyURL).(Values)
-			userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
-			log.Info().Str("userID", txtid).Msg("User info cache updated with Proxy configuration")
-		}
+		updateCachedUserInfo(token, map[string]string{"Proxy": t.ProxyURL})
 
 		response := map[string]interface{}{
 			"Details":           "Proxy configured successfully",
@@ -7162,24 +7076,13 @@ func (s *server) ConfigureS3() http.HandlerFunc {
 
 		// Update userinfocache with S3 configuration
 		token := r.Context().Value("userinfo").(Values).Get("Token")
-		if cachedUserInfo, found := userinfocache.Get(token); found {
-			updatedUserInfo := cachedUserInfo.(Values)
-
-			// Update S3-related fields in cache
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3Enabled", strconv.FormatBool(t.Enabled)).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3Endpoint", t.Endpoint).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3Region", t.Region).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3Bucket", t.Bucket).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3AccessKey", t.AccessKey).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3SecretKey", t.SecretKey).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3PathStyle", strconv.FormatBool(t.PathStyle)).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3PublicURL", t.PublicURL).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "MediaDelivery", t.MediaDelivery).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3RetentionDays", strconv.Itoa(t.RetentionDays)).(Values)
-
-			userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
-			log.Info().Str("userID", txtid).Msg("User info cache updated with S3 configuration")
-		}
+		updateCachedUserInfo(token, map[string]string{
+			"S3Enabled": strconv.FormatBool(t.Enabled), "S3Endpoint": t.Endpoint,
+			"S3Region": t.Region, "S3Bucket": t.Bucket, "S3AccessKey": t.AccessKey,
+			"S3SecretKey": t.SecretKey, "S3PathStyle": strconv.FormatBool(t.PathStyle),
+			"S3PublicURL": t.PublicURL, "MediaDelivery": t.MediaDelivery,
+			"S3RetentionDays": strconv.Itoa(t.RetentionDays),
+		})
 
 		response := map[string]interface{}{
 			"Details": "S3 configuration saved successfully",
@@ -7383,7 +7286,7 @@ func (s *server) GetHistory() http.HandlerFunc {
 			// Before returning error, try refreshing the cache in case the DB was updated
 			token := r.Context().Value("userinfo").(Values).Get("Token")
 			log.Info().Str("userId", txtid).Msg("History is 0, invalidating cache and trying fresh DB lookup")
-			userinfocache.Delete(token)
+			deleteCachedUserInfo(token)
 
 			// Re-fetch from database
 			var newHistoryValue sql.NullInt64
@@ -7578,14 +7481,7 @@ func (s *server) ConfigureHmac() http.HandlerFunc {
 			return
 		}
 
-		if cachedUserInfo, found := userinfocache.Get(token); found {
-			updatedUserInfo := cachedUserInfo.(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "HasHmac", "true").(Values)
-			hmacKeyEncrypted := base64.StdEncoding.EncodeToString(encryptedHmacKey)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "HmacKeyEncrypted", hmacKeyEncrypted).(Values)
-			userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
-			log.Info().Str("userID", txtid).Msg("User info cache updated with HMAC configuration")
-		}
+		updateCachedUserInfo(token, map[string]string{"HasHmac": "true", "HmacKeyEncrypted": base64.StdEncoding.EncodeToString(encryptedHmacKey)})
 
 		response := map[string]interface{}{
 			"Details": "HMAC configuration saved successfully",
@@ -7647,13 +7543,7 @@ func (s *server) DeleteHmacConfig() http.HandlerFunc {
 			return
 		}
 
-		if cachedUserInfo, found := userinfocache.Get(token); found {
-			updatedUserInfo := cachedUserInfo.(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "HasHmac", "false").(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "HmacKeyEncrypted", "").(Values)
-			userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
-			log.Info().Str("userID", txtid).Msg("User info cache updated - HMAC configuration removed")
-		}
+		updateCachedUserInfo(token, map[string]string{"HasHmac": "false", "HmacKeyEncrypted": ""})
 
 		s.respondWithJSON(w, http.StatusOK, map[string]interface{}{
 			"Details": "HMAC configuration deleted successfully",
