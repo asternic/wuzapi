@@ -304,6 +304,8 @@ func (m *S3Manager) UploadReaderToS3(ctx context.Context, userID, key string, re
 	return nil
 }
 
+const loadUserS3DeliverySQL = "SELECT CASE WHEN s3_enabled THEN 'true' ELSE 'false' END AS s3_enabled, COALESCE(media_delivery, 'base64') AS media_delivery FROM users WHERE id = $1"
+
 // GetPublicURL generates public URL for S3 object
 func (m *S3Manager) GetPublicURL(userID, key string) string {
 	_, config, ok := m.GetClient(userID)
@@ -316,26 +318,38 @@ func (m *S3Manager) GetPublicURL(userID, key string) string {
 		return fmt.Sprintf("%s/%s/%s", strings.TrimRight(config.PublicURL, "/"), config.Bucket, key)
 	}
 
-	// Generate standard S3 URL
+	endpoint := strings.TrimRight(config.Endpoint, "/")
+
+	// Standard AWS S3 when no custom endpoint is configured or endpoint points to amazonaws.com
+	if endpoint == "" || strings.Contains(endpoint, "amazonaws.com") {
+		region := config.Region
+		if region == "" {
+			region = "us-east-1"
+		}
+		if config.PathStyle {
+			if endpoint != "" {
+				return fmt.Sprintf("%s/%s/%s", endpoint, config.Bucket, key)
+			}
+			return fmt.Sprintf("https://s3.%s.amazonaws.com/%s/%s", region, config.Bucket, key)
+		}
+		return fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", config.Bucket, region, key)
+	}
+
+	// Generate standard path-style S3 URL for custom endpoint
 	if config.PathStyle {
-		return fmt.Sprintf("%s/%s/%s",
-			strings.TrimRight(config.Endpoint, "/"),
-			config.Bucket,
-			key)
+		return fmt.Sprintf("%s/%s/%s", endpoint, config.Bucket, key)
 	}
 
-	// Virtual hosted-style URL
-	if strings.Contains(config.Endpoint, "amazonaws.com") {
-		return fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s",
-			config.Bucket,
-			config.Region,
-			key)
+	// Virtual hosted-style URL for other S3-compatible services
+	scheme := "https"
+	host := endpoint
+	if strings.HasPrefix(host, "http://") {
+		scheme = "http"
+		host = strings.TrimPrefix(host, "http://")
+	} else {
+		host = strings.TrimPrefix(host, "https://")
 	}
-
-	// For other S3-compatible services
-	endpoint := strings.TrimPrefix(config.Endpoint, "https://")
-	endpoint = strings.TrimPrefix(endpoint, "http://")
-	return fmt.Sprintf("https://%s.%s/%s", config.Bucket, endpoint, key)
+	return fmt.Sprintf("%s://%s.%s/%s", scheme, config.Bucket, host, key)
 }
 
 // TestConnection tests S3 connection
