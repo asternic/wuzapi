@@ -63,6 +63,7 @@ var (
 	waDebug             = flag.String("wadebug", "", "Enable whatsmeow debug (INFO or DEBUG)")
 	logType             = flag.String("logtype", "console", "Type of log output (console or json)")
 	skipMedia           = flag.Bool("skipmedia", false, "Do not attempt to download media in messages")
+	skipContacts        = flag.Bool("skipcontacts", false, "Do not store contacts and chat settings synced from WhatsApp")
 	osName              = flag.String("osname", "Mac OS 10", "Connection OSName in Whatsapp")
 	platformType        = flag.String("platformtype", "DESKTOP", "Device platform type (DESKTOP, IPAD, ANDROID_TABLET, IOS_PHONE, ANDROID_PHONE, etc.)")
 	autoPresenceMode    = flag.String("autopresence", "available", "Automatic presence after connecting (available or unavailable)")
@@ -225,8 +226,30 @@ func newSafeHTTPClient() *http.Client {
 	}
 }
 
+func init() {
+	for _, cidr := range []string{
+		"0.0.0.0/8",      // RFC1122 "this network" (routes to localhost on Linux)
+		"127.0.0.0/8",    // IPv4 loopback
+		"10.0.0.0/8",     // RFC1918
+		"172.16.0.0/12",  // RFC1918
+		"192.168.0.0/16", // RFC1918
+		"100.64.0.0/10",  // RFC6598 Carrier-Grade NAT
+		"169.254.0.0/16", // RFC3927 link-local
+		"::/128",         // IPv6 unspecified
+		"::1/128",        // IPv6 loopback
+		"fc00::/7",       // RFC4193 IPv6 Unique Local Address (private)
+		"fe80::/10",      // IPv6 link-local
+	} {
+		_, block, err := net.ParseCIDR(cidr)
+		if err != nil {
+			panic(fmt.Sprintf("Failed to parse CIDR string: %s: %v", cidr, err))
+		}
+		privateIPBlocks = append(privateIPBlocks, block)
+	}
+}
+
 func isPrivateOrLoopback(ip net.IP) bool {
-	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return true
 	}
 	for _, block := range privateIPBlocks {
@@ -242,23 +265,6 @@ func main() {
 	err := loadEnvAndConfigureLogging()
 	if err != nil {
 		log.Warn().Err(err).Msg("It was not possible to load the .env file (it may not exist).")
-	}
-
-	for _, cidr := range []string{
-		"127.0.0.0/8",    // IPv4 loopback
-		"10.0.0.0/8",     // RFC1918
-		"172.16.0.0/12",  // RFC1918
-		"192.168.0.0/16", // RFC1918
-		"100.64.0.0/10",  // RFC6598 Carrier-Grade NAT
-		"169.254.0.0/16", // RFC3927 link-local
-		"::1/128",        // IPv6 loopback
-		"fe80::/10",      // IPv6 link-local
-	} {
-		_, block, err := net.ParseCIDR(cidr)
-		if err != nil {
-			log.Fatal().Err(err).Msgf("Failed to parse CIDR string: %s", cidr)
-		}
-		privateIPBlocks = append(privateIPBlocks, block)
 	}
 
 	flag.Parse()
@@ -300,6 +306,10 @@ func main() {
 	}
 	if v := os.Getenv("WUZAPI_WEBHOOK_USE_PROXY"); v != "" {
 		*globalWebhookUseProxy = strings.ToLower(v) == "true" || v == "1"
+	}
+
+	if contactStoreSkipped() {
+		log.Info().Msg("Contacts and chat settings synced from WhatsApp will not be stored")
 	}
 
 	log.Info().
