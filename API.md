@@ -753,7 +753,7 @@ Response:
 
 ## Gets all contacts
 
-Gets all contacts for the account. Returns an empty list when the server runs with `WUZAPI_SKIP_CONTACTS=true` or `-skipcontacts`.
+Gets all contacts for the account. Returns an empty contact map (`{}` in the response data) when the server runs with `WUZAPI_SKIP_CONTACTS=true` or `-skipcontacts`. Existing stored rows are not deleted. This option also affects the recipient list for `status@broadcast` when WhatsApp status privacy uses all contacts or an exclusion list; a successful send can reach only the linked account. See [Contact data minimization](README.md#contact-data-minimization) for details.
 
 Endpoint: _/user/contacts_
 

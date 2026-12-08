@@ -658,13 +658,29 @@ By default, whatsmeow stores each linked account's address book (saved contact
 names, push names, business names and redacted phones) and per-chat settings
 (muted, pinned, archived) as WhatsApp syncs them. Set `WUZAPI_SKIP_CONTACTS=true`
 or pass `-skipcontacts` to keep that data out of the database, for example to
-follow data minimization under privacy laws such as LGPD or GDPR. Sending and
-receiving messages do not depend on it.
+follow data minimization under privacy laws such as LGPD or GDPR. Direct and
+group messaging do not depend on the saved contact list.
 
-With the option enabled, `GET /user/contacts` returns an empty list and message
-webhooks no longer include the saved contact name. Rows stored before the option
-was enabled are not removed. Combined with a `history` of 0 and `-skipmedia`,
-WuzAPI keeps no message content, media or address book for the account.
+Both supplied Docker Compose and Swarm configurations forward
+`WUZAPI_SKIP_CONTACTS` to the application container, defaulting to `false`.
+Set it in the deployment environment (or the Compose `.env` file) before
+recreating the service.
+
+With the option enabled, `GET /user/contacts` returns an empty contact map.
+Names obtained from the saved contact store are unavailable; names supplied in
+live messages can still appear in events. Rows stored before the option was
+enabled are not removed. A `history` of 0 and `-skipmedia` separately disable
+application message-history writes and automatic incoming-media downloads;
+these settings do not redact webhooks, disable external event delivery, or
+remove existing data.
+
+**Status broadcasts:** with this option enabled, sending to `status@broadcast`
+with WhatsApp privacy set to all contacts or a contact-exclusion list cannot
+resolve recipients from the discarded address book. The recipient list can
+contain only the linked account itself, so a successful send does not mean its
+contacts received the status. Keep contact storage enabled if you rely on these
+status audiences. An explicit WhatsApp status-privacy whitelist is resolved
+separately by whatsmeow.
 
 ## Pairing history sync
 
