@@ -279,11 +279,59 @@ curl -s -X POST -H 'Authorization: {{WUZAPI_ADMIN_TOKEN}}' http://localhost:8080
 The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
 * Message
+* Archive
+* Pin
+* Mute
+* Star
+* DeleteChat
+* ClearChat
+* MarkChatAsRead
+* DeleteForMe
+* Contact
+* PushName
+* BusinessName
 * SendMessage (message sent through the API, delivered with `source: "api"`)
 * ReadReceipt
 * HistorySync
 * ChatPresence
 
+
+### Chat and contact change events
+
+Subscribe to individual event names or `All` to receive changes made from other
+linked devices. The existing `All` subscription includes these new types:
+
+| Type | Change |
+| --- | --- |
+| `Archive` | Chat archived or unarchived |
+| `Pin` | Chat pinned or unpinned |
+| `Mute` | Chat mute settings changed |
+| `Star` | Message starred or unstarred |
+| `DeleteChat` | Chat deleted on another device |
+| `ClearChat` | Chat cleared on another device |
+| `MarkChatAsRead` | Chat marked read or unread |
+| `DeleteForMe` | Message deleted only for this account |
+| `Contact` | Saved contact details changed |
+| `PushName` | Sender's display name changed |
+| `BusinessName` | Sender's verified business name changed |
+
+The usual envelope contains `type` and the original whatsmeow object in `event`.
+For chat actions, inspect `event.Action`; `Star` and `DeleteForMe` identify the
+message with `event.ChatJID` and `event.MessageID`. These notifications use the
+existing subscription and delivery pipeline for user/global webhooks, RabbitMQ,
+and stdio notifications. No new HTTP or JSON-RPC request method is needed.
+
+Chat/contact app-state events marked `FromFullSync: true` are skipped, so these
+notifications describe incremental changes rather than an initial-state snapshot.
+`PushName` and `BusinessName` do not have a full-sync marker in the pinned library.
+`WUZAPI_IGNORE_GROUP_EVENTS=true` also filters these new events for group chats,
+including name changes originating from group messages.
+
+With `WUZAPI_SKIP_CONTACTS=true`, whatsmeow does not generate the usual `PushName`
+and `BusinessName` notifications because its contact store reports no persisted
+name change. Live `Contact` and chat-setting events can still be forwarded: that
+option controls storage and does not redact event delivery. Receiving a deletion
+or clear notification does not itself delete WuzAPI's stored local history.
 
 ## Sets webhook
 
@@ -482,6 +530,17 @@ You can subscribe to different types of messages so they are POSTED to your conf
 Available message types to subscribe to are: 
 
 * Message
+* Archive
+* Pin
+* Mute
+* Star
+* DeleteChat
+* ClearChat
+* MarkChatAsRead
+* DeleteForMe
+* Contact
+* PushName
+* BusinessName
 * ReadReceipt
 * HistorySync
 * ChatPresence

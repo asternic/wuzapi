@@ -652,6 +652,21 @@ go build .
 
 - [wuzapi TypeScript / Node Client](https://github.com/gusnips/wuzapi-node)
 
+## Chat and contact change notifications
+
+For CRM/helpdesk integrations, subscribe to `Archive`, `Pin`, `Mute`, `Star`,
+`DeleteChat`, `ClearChat`, `MarkChatAsRead`, `DeleteForMe`, `Contact`, `PushName`,
+and `BusinessName`, or use `All`. Existing `All` subscribers receive these new
+event types. Delivery uses the existing webhook, RabbitMQ, or stdio path.
+Full-sync snapshot actions are excluded; these events report incremental changes
+and do not automatically rewrite WuzAPI's local message history.
+
+`WUZAPI_IGNORE_GROUP_EVENTS=true` filters group-scoped changes. With
+`WUZAPI_SKIP_CONTACTS=true`, `PushName` and `BusinessName` are normally absent
+because the no-op contact store does not report name changes; live `Contact`
+and chat-setting events can still be delivered. See
+[chat and contact event details](API.md#chat-and-contact-change-events).
+
 ## Contact data minimization
 
 By default, whatsmeow stores each linked account's address book (saved contact

@@ -672,12 +672,29 @@ paths:
         The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
         * Message
+        * Archive
+        * Pin
+        * Mute
+        * Star
+        * DeleteChat
+        * ClearChat
+        * MarkChatAsRead
+        * DeleteForMe
+        * Contact
+        * PushName
+        * BusinessName
         * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
         * HistorySync
         * ChatPresence
         * All (subscribes to all event types)
+
+        Chat/contact change events marked FromFullSync are excluded. All includes
+        the new event types. Group-scoped changes respect WUZAPI_IGNORE_GROUP_EVENTS.
+        With WUZAPI_SKIP_CONTACTS, PushName and BusinessName are normally absent;
+        live Contact/settings events may still be delivered. Forwarding a deletion
+        or clear event does not itself remove WuzAPI local message history.
       security:
         - ApiKeyAuth: []
       responses:
@@ -700,12 +717,29 @@ paths:
         The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
         * Message
+        * Archive
+        * Pin
+        * Mute
+        * Star
+        * DeleteChat
+        * ClearChat
+        * MarkChatAsRead
+        * DeleteForMe
+        * Contact
+        * PushName
+        * BusinessName
         * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
         * HistorySync
         * ChatPresence
         * All (subscribes to all event types)
+
+        Chat/contact change events marked FromFullSync are excluded. All includes
+        the new event types. Group-scoped changes respect WUZAPI_IGNORE_GROUP_EVENTS.
+        With WUZAPI_SKIP_CONTACTS, PushName and BusinessName are normally absent;
+        live Contact/settings events may still be delivered. Forwarding a deletion
+        or clear event does not itself remove WuzAPI local message history.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -747,12 +781,29 @@ paths:
         The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
         * Message
+        * Archive
+        * Pin
+        * Mute
+        * Star
+        * DeleteChat
+        * ClearChat
+        * MarkChatAsRead
+        * DeleteForMe
+        * Contact
+        * PushName
+        * BusinessName
         * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
         * HistorySync
         * ChatPresence
         * All (subscribes to all event types)
+
+        Chat/contact change events marked FromFullSync are excluded. All includes
+        the new event types. Group-scoped changes respect WUZAPI_IGNORE_GROUP_EVENTS.
+        With WUZAPI_SKIP_CONTACTS, PushName and BusinessName are normally absent;
+        live Contact/settings events may still be delivered. Forwarding a deletion
+        or clear event does not itself remove WuzAPI local message history.
       security:
         - ApiKeyAuth: []
       requestBody:

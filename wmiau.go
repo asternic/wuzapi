@@ -1725,6 +1725,72 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "JoinedGroup"
 		dowebhook = 1
 		log.Info().Str("jid", evt.JID.String()).Msg("Joined group")
+	case *events.Archive:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Archive"
+		dowebhook = 1
+	case *events.Pin:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Pin"
+		dowebhook = 1
+	case *events.Mute:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Mute"
+		dowebhook = 1
+	case *events.Star:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Star"
+		dowebhook = 1
+	case *events.DeleteChat:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "DeleteChat"
+		dowebhook = 1
+	case *events.ClearChat:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "ClearChat"
+		dowebhook = 1
+	case *events.MarkChatAsRead:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "MarkChatAsRead"
+		dowebhook = 1
+	case *events.DeleteForMe:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "DeleteForMe"
+		dowebhook = 1
+	case *events.Contact:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Contact"
+		dowebhook = 1
+	case *events.PushName:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "PushName"
+		dowebhook = 1
+	case *events.BusinessName:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "BusinessName"
+		dowebhook = 1
 	case *events.Picture:
 		postmap["type"] = "Picture"
 		dowebhook = 1
