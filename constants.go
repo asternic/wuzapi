@@ -4,6 +4,7 @@ package main
 var supportedEventTypes = []string{
 	// Messages and Communication
 	"Message",
+	"SendMessage",
 	"UndecryptableMessage",
 	"Receipt",
 	"MediaRetry",
@@ -45,7 +46,14 @@ var supportedEventTypes = []string{
 	"OfflineSyncCompleted",
 	"OfflineSyncPreview",
 
+	// Chat, message and contact state (changes made on other devices, and push name changes)
+	"LabelEdit",
+	"LabelAssociationChat",
+	"LabelAssociationMessage",
+	"PollVote",
+
 	// Calls
+	"CallReject",
 	"CallOffer",
 	"CallAccept",
 	"CallTerminate",
@@ -70,6 +78,19 @@ var supportedEventTypes = []string{
 
 	// Facebook/Meta Bridge
 	"FBMessage",
+
+	// Chat state and contacts (app state)
+	"Archive",
+	"Pin",
+	"Mute",
+	"Star",
+	"DeleteChat",
+	"ClearChat",
+	"MarkChatAsRead",
+	"DeleteForMe",
+	"Contact",
+	"PushName",
+	"BusinessName",
 
 	// Special - receives all events
 	"All",

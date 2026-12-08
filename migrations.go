@@ -118,21 +118,28 @@ var migrations = []Migration{
 	},
 	{
 		ID:    18,
+		Name:  "unique_user_tokens",
+		UpSQL: uniqueUserTokensSQL,
+	},
+	// Experimental SIP migrations use a separate range so future main
+	// migrations can retain their published IDs without another collision.
+	{
+		ID:    sipTargetMigrationID,
 		Name:  "add_sip_gateway_target",
 		UpSQL: `ALTER TABLE users ADD COLUMN sip_gateway_target TEXT;`,
 	},
 	{
-		ID:    19,
+		ID:    sipMaxCallsMigrationID,
 		Name:  "add_sip_gateway_max_calls",
 		UpSQL: `ALTER TABLE users ADD COLUMN sip_gateway_max_calls INTEGER NOT NULL DEFAULT 2 CHECK (sip_gateway_max_calls BETWEEN 1 AND 32);`,
 	},
 	{
-		ID:    20,
+		ID:    sipOutboundMigrationID,
 		Name:  "add_sip_gateway_outbound",
 		UpSQL: `ALTER TABLE users ADD COLUMN sip_gateway_outbound BOOLEAN NOT NULL DEFAULT FALSE;`,
 	},
 	{
-		ID:   21,
+		ID:   sipAuthMigrationID,
 		Name: "add_sip_gateway_auth",
 		UpSQL: `ALTER TABLE users ADD COLUMN sip_gateway_auth_username TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN sip_gateway_auth_password TEXT NOT NULL DEFAULT '';`,
@@ -336,6 +343,10 @@ func initializeSchema(db *sqlx.DB) error {
 	// Create migrations table if it doesn't exist
 	if err := createMigrationsTable(db); err != nil {
 		return fmt.Errorf("failed to create migrations table: %w", err)
+	}
+
+	if err := normalizeLegacySIPMigrationIDs(db); err != nil {
+		return fmt.Errorf("failed to normalize legacy SIP migrations: %w", err)
 	}
 
 	// Get already applied migrations
@@ -634,6 +645,8 @@ func applyMigration(db *sqlx.DB, migration Migration) error {
 		} else {
 			_, err = tx.Exec(migration.UpSQL)
 		}
+	} else if migration.ID == 18 {
+		err = migrateUniqueUserTokens(tx)
 	} else if migration.ID == 10 || migration.ID == 12 {
 		if db.DriverName() == "sqlite" {
 			err = addColumnIfNotExistsSQLite(tx, "users", "webhook_use_proxy", "BOOLEAN DEFAULT 1")

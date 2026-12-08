@@ -36,6 +36,32 @@ func shouldDropGroupEvent(rawEvt any) bool {
 		return true
 	case *events.Picture:
 		return isGroupJID(evt.JID)
+	case *events.Archive:
+		return isGroupJID(evt.JID)
+	case *events.Pin:
+		return isGroupJID(evt.JID)
+	case *events.Mute:
+		return isGroupJID(evt.JID)
+	case *events.Star:
+		return isGroupJID(evt.ChatJID)
+	case *events.DeleteChat:
+		return isGroupJID(evt.JID)
+	case *events.ClearChat:
+		return isGroupJID(evt.JID)
+	case *events.MarkChatAsRead:
+		return isGroupJID(evt.JID)
+	case *events.DeleteForMe:
+		return isGroupJID(evt.ChatJID)
+	case *events.Contact:
+		return isGroupJID(evt.JID)
+	case *events.PushName:
+		return evt.Message != nil && (evt.Message.IsGroup || isGroupJID(evt.Message.Chat))
+	case *events.BusinessName:
+		return evt.Message != nil && (evt.Message.IsGroup || isGroupJID(evt.Message.Chat))
+	case *events.LabelAssociationChat:
+		return isGroupJID(evt.JID)
+	case *events.LabelAssociationMessage:
+		return isGroupJID(evt.JID)
 	case *events.CallOffer:
 		return !evt.GroupJID.IsEmpty()
 	case *events.CallAccept:

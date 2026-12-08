@@ -78,6 +78,7 @@ you can use to alter behaviour
 * -autopresence : automatic presence after connecting, either available (default) or unavailable
 * -proxypoolfallback : when every proxy pool entry is full, either block (default, refuse to connect) or direct (connect without a proxy)
 * -skipmedia : Skip downloading media from messages
+* -skipcontacts : Do not store contacts and chat settings synced from WhatsApp (see [Contact data minimization](#contact-data-minimization))
 * -wadebug : enable whatsmeow debug, either INFO or DEBUG levels are suported
 
 * -sslcertificate : SSL Certificate File
@@ -122,6 +123,29 @@ WUZAPI_ADMIN_TOKEN=your_admin_token_here
 WUZAPI_GLOBAL_ENCRYPTION_KEY=your_32_byte_encryption_key_here
 WUZAPI_GLOBAL_HMAC_KEY=your_global_hmac_key_here
 ```
+
+#### User token uniqueness upgrade
+
+Migration 18 adds a unique index on `users.token` for SQLite and PostgreSQL.
+It does not rotate tokens, delete accounts, or choose an owner for a shared token.
+If any token is duplicated (including an empty token), startup stops before the
+migration is recorded and reports up to 20 affected user IDs without printing tokens.
+
+Before upgrading, identify affected accounts without displaying their credentials:
+
+```sql
+SELECT id FROM users
+WHERE token IN (SELECT token FROM users GROUP BY token HAVING COUNT(*) > 1)
+ORDER BY id;
+```
+
+Assign distinct, nonblank tokens to the affected accounts using the previous
+version's admin update API before the upgrade, or a parameterized database update
+while the service is stopped. Update the affected integrations to use their new
+tokens, then restart; the migration safely retries. Back up the database before
+maintenance. Existing distinct tokens are preserved byte for byte. Authentication
+rejects empty and whitespace-only credentials, including legacy entries in cache.
+Concurrent user creation and token edits that collide return HTTP `409`.
 
 #### Optional Settings
 
@@ -473,22 +497,28 @@ go build .
     </a>
   </td>
 <td align="center">
-    <a href="https://github.com/xenodium">
-      <img src="https://avatars.githubusercontent.com/u/8107219?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>xenodium</b></sub>
-    </a>
-  </td>
-</tr><tr>
-<td align="center">
     <a href="https://github.com/ThiagoBauken">
       <img src="https://avatars.githubusercontent.com/u/107090829?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>ThiagoBauken</b></sub>
     </a>
   </td>
+</tr><tr>
 <td align="center">
-    <a href="https://github.com/ramon-victor">
-      <img src="https://avatars.githubusercontent.com/u/13617054?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>ramon-victor</b></sub>
+    <a href="https://github.com/xenodium">
+      <img src="https://avatars.githubusercontent.com/u/8107219?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>xenodium</b></sub>
+    </a>
+  </td>
+<td align="center">
+    <a href="https://github.com/marceloangelim">
+      <img src="https://avatars.githubusercontent.com/u/82295660?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>marceloangelim</b></sub>
+    </a>
+  </td>
+<td align="center">
+    <a href="https://github.com/bernardoruz">
+      <img src="https://avatars.githubusercontent.com/u/52004517?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>bernardoruz</b></sub>
     </a>
   </td>
 <td align="center">
@@ -498,15 +528,28 @@ go build .
     </a>
   </td>
 <td align="center">
+    <a href="https://github.com/ramon-victor">
+      <img src="https://avatars.githubusercontent.com/u/13617054?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>ramon-victor</b></sub>
+    </a>
+  </td>
+<td align="center">
     <a href="https://github.com/vitorsilvalima">
       <img src="https://avatars.githubusercontent.com/u/9752658?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>vitorsilvalima</b></sub>
     </a>
   </td>
+</tr><tr>
 <td align="center">
     <a href="https://github.com/Piahn">
       <img src="https://avatars.githubusercontent.com/u/132025108?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>Piahn</b></sub>
+    </a>
+  </td>
+<td align="center">
+    <a href="https://github.com/eliasmeireles">
+      <img src="https://avatars.githubusercontent.com/u/13203692?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>eliasmeireles</b></sub>
     </a>
   </td>
 <td align="center">
@@ -515,35 +558,16 @@ go build .
       <sub><b>netrixken</b></sub>
     </a>
   </td>
-</tr><tr>
 <td align="center">
-    <a href="https://github.com/eliasmeireles">
-      <img src="https://avatars.githubusercontent.com/u/13203692?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>eliasmeireles</b></sub>
+    <a href="https://github.com/luizrgf2">
+      <img src="https://avatars.githubusercontent.com/u/71092163?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>luizrgf2</b></sub>
     </a>
   </td>
 <td align="center">
-    <a href="https://github.com/igortrinidad">
-      <img src="https://avatars.githubusercontent.com/u/13478652?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>igortrinidad</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/Alg0rix">
-      <img src="https://avatars.githubusercontent.com/u/53804949?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>Alg0rix</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/pedroafonso18">
-      <img src="https://avatars.githubusercontent.com/u/157052926?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>pedroafonso18</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/RuanAyram">
-      <img src="https://avatars.githubusercontent.com/u/16547662?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>RuanAyram</b></sub>
+    <a href="https://github.com/andreydruz">
+      <img src="https://avatars.githubusercontent.com/u/976438?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>andreydruz</b></sub>
     </a>
   </td>
 <td align="center">
@@ -554,27 +578,27 @@ go build .
   </td>
 </tr><tr>
 <td align="center">
-    <a href="https://github.com/andreydruz">
-      <img src="https://avatars.githubusercontent.com/u/976438?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>andreydruz</b></sub>
+    <a href="https://github.com/RuanAyram">
+      <img src="https://avatars.githubusercontent.com/u/16547662?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>RuanAyram</b></sub>
     </a>
   </td>
 <td align="center">
-    <a href="https://github.com/luizrgf2">
-      <img src="https://avatars.githubusercontent.com/u/71092163?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>luizrgf2</b></sub>
+    <a href="https://github.com/pedroafonso18">
+      <img src="https://avatars.githubusercontent.com/u/157052926?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>pedroafonso18</b></sub>
     </a>
   </td>
 <td align="center">
-    <a href="https://github.com/guna64">
-      <img src="https://avatars.githubusercontent.com/u/21063937?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>guna64</b></sub>
+    <a href="https://github.com/Alg0rix">
+      <img src="https://avatars.githubusercontent.com/u/53804949?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>Alg0rix</b></sub>
     </a>
   </td>
 <td align="center">
-    <a href="https://github.com/My-con">
-      <img src="https://avatars.githubusercontent.com/u/123265027?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>My-con</b></sub>
+    <a href="https://github.com/igortrinidad">
+      <img src="https://avatars.githubusercontent.com/u/13478652?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>igortrinidad</b></sub>
     </a>
   </td>
 <td align="center">
@@ -584,40 +608,40 @@ go build .
     </a>
   </td>
 <td align="center">
+    <a href="https://github.com/claytonhmagalhaess">
+      <img src="https://avatars.githubusercontent.com/u/47343472?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>claytonhmagalhaess</b></sub>
+    </a>
+  </td>
+</tr><tr>
+<td align="center">
+    <a href="https://github.com/gusnips">
+      <img src="https://avatars.githubusercontent.com/u/981265?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>gusnips</b></sub>
+    </a>
+  </td>
+<td align="center">
     <a href="https://github.com/jeffersonfelixdev">
       <img src="https://avatars.githubusercontent.com/u/3003222?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>jeffersonfelixdev</b></sub>
     </a>
   </td>
-</tr><tr>
 <td align="center">
-    <a href="https://github.com/claytonhmagalhaess">
-      <img src="https://avatars.githubusercontent.com/u/47343472?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>claytonhmagalhaess</b></sub>
+    <a href="https://github.com/My-con">
+      <img src="https://avatars.githubusercontent.com/u/123265027?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>My-con</b></sub>
+    </a>
+  </td>
+<td align="center">
+    <a href="https://github.com/guna64">
+      <img src="https://avatars.githubusercontent.com/u/21063937?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>guna64</b></sub>
     </a>
   </td>
 <td align="center">
     <a href="https://github.com/paul-lestyo">
       <img src="https://avatars.githubusercontent.com/u/51690314?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>paul-lestyo</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/luiis716">
-      <img src="https://avatars.githubusercontent.com/u/97978347?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>luiis716</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/lcsztl">
-      <img src="https://avatars.githubusercontent.com/u/120515628?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>lcsztl</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/dgattupalli696">
-      <img src="https://avatars.githubusercontent.com/u/219828309?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>dgattupalli696</b></sub>
     </a>
   </td>
 </tr></table>
@@ -627,6 +651,51 @@ go build .
 ## Clients
 
 - [wuzapi TypeScript / Node Client](https://github.com/gusnips/wuzapi-node)
+
+## Chat and contact change notifications
+
+For CRM/helpdesk integrations, subscribe to `Archive`, `Pin`, `Mute`, `Star`,
+`DeleteChat`, `ClearChat`, `MarkChatAsRead`, `DeleteForMe`, `Contact`, `PushName`,
+and `BusinessName`, or use `All`. Existing `All` subscribers receive these new
+event types. Delivery uses the existing webhook, RabbitMQ, or stdio path.
+Full-sync snapshot actions are excluded; these events report incremental changes
+and do not automatically rewrite WuzAPI's local message history.
+
+`WUZAPI_IGNORE_GROUP_EVENTS=true` filters group-scoped changes. With
+`WUZAPI_SKIP_CONTACTS=true`, `PushName` and `BusinessName` are normally absent
+because the no-op contact store does not report name changes; live `Contact`
+and chat-setting events can still be delivered. See
+[chat and contact event details](API.md#chat-and-contact-change-events).
+
+## Contact data minimization
+
+By default, whatsmeow stores each linked account's address book (saved contact
+names, push names, business names and redacted phones) and per-chat settings
+(muted, pinned, archived) as WhatsApp syncs them. Set `WUZAPI_SKIP_CONTACTS=true`
+or pass `-skipcontacts` to keep that data out of the database, for example to
+follow data minimization under privacy laws such as LGPD or GDPR. Direct and
+group messaging do not depend on the saved contact list.
+
+Both supplied Docker Compose and Swarm configurations forward
+`WUZAPI_SKIP_CONTACTS` to the application container, defaulting to `false`.
+Set it in the deployment environment (or the Compose `.env` file) before
+recreating the service.
+
+With the option enabled, `GET /user/contacts` returns an empty contact map.
+Names obtained from the saved contact store are unavailable; names supplied in
+live messages can still appear in events. Rows stored before the option was
+enabled are not removed. A `history` of 0 and `-skipmedia` separately disable
+application message-history writes and automatic incoming-media downloads;
+these settings do not redact webhooks, disable external event delivery, or
+remove existing data.
+
+**Status broadcasts:** with this option enabled, sending to `status@broadcast`
+with WhatsApp privacy set to all contacts or a contact-exclusion list cannot
+resolve recipients from the discarded address book. The recipient list can
+contain only the linked account itself, so a successful send does not mean its
+contacts received the status. Keep contact storage enabled if you rely on these
+status audiences. An explicit WhatsApp status-privacy whitelist is resolved
+separately by whatsmeow.
 
 ## Pairing history sync
 
@@ -769,6 +838,16 @@ Administrators can also call `DELETE /admin/users/{id}/preserve-devices` with th
 This recovery stops the instance without remote logout and preserves every stored device, without choosing among candidates. It requires no manual database edits. To use the number again, create a new instance and pair it again so exact device ownership is recorded. Cleanup of orphaned WhatsApp credentials is separate. See [deletion API and recovery responses](API.md#delete-user) for details and failure behavior.
 
 ### Experimental inbound WhatsApp calls over SIP
+
+SIP schema migrations use IDs 1001–1004, separate from main's migrations.
+On upgrades from earlier SIP builds, the legacy migration records 18–21 are
+recognized by their exact SIP names and moved transactionally to the new IDs.
+Routes, call limits, outbound permissions, and encrypted SIP credentials are
+preserved. Back up the database before the first startup after this upgrade;
+returning to an older SIP build requires restoring its pre-upgrade database
+snapshot. Migration 18 from main still enforces user-token uniqueness; see
+[the token uniqueness upgrade notes](#user-token-uniqueness-upgrade) if the
+existing database contains duplicate tokens.
 
 WuzAPI forwards incoming one-to-one WhatsApp voice calls to a SIP PBX using the
 account's existing linked device. Asterisk can deliver the calls to WebPhone PRO,

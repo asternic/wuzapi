@@ -200,7 +200,7 @@ paths:
       tags:
         - Admin
       summary: Create a new user
-      description: Add a new user to the database.
+      description: Add a new user to the database. Tokens are trimmed, must be nonblank and are unique across users, including concurrent create and edit requests.
       security:
         - AdminAuth: []
       requestBody:
@@ -238,6 +238,10 @@ paths:
                     media_delivery: "both"
                     retention_days: 30
                   history: 0
+        '400':
+          description: Invalid payload or empty/whitespace-only token.
+        '409':
+          description: Token already belongs to another user; the user was not created.
   /admin/users/{id}:
     get:
       tags:
@@ -261,6 +265,48 @@ paths:
             application/json:
               schema:
                 example: { "code": 200, "data": [ { "connected": true, "events": "All", "expiration": 0, "id": "bec45bb93cbd24cbec32941ec3c93a12", "jid": "5491155551122:12@s.whatsapp.net", "loggedIn": true, "name": "Some User", "proxy_url": "", "qrcode": "", "token": "d030sl9aDL39sl3075zz", "webhook": "https://some.domain/webhook" } ], "success": true }
+    put:
+      tags:
+        - Admin
+      summary: Edit a user
+      description: >-
+        Applies a partial update. Omit token to retain it. Nonempty token values
+        are trimmed and whitespace-only values are rejected. Token uniqueness
+        is enforced by the database across concurrent creates and edits. A
+        rejected duplicate-token edit applies none of the other fields.
+        Successful token rotation invalidates the previous cached credential.
+      security:
+        - AdminAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                token:
+                  type: string
+                  description: New unique token, or omit to keep the current token.
+                name:
+                  type: string
+              additionalProperties: true
+      responses:
+        '200':
+          description: User updated.
+        '400':
+          description: Invalid payload, whitespace-only token, or no fields to update.
+        '404':
+          description: User not found.
+        '409':
+          description: Token belongs to another user; no fields were changed.
+        '500':
+          description: Database or internal failure.
     delete:
       tags:
         - Admin
@@ -683,11 +729,34 @@ paths:
         The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
         * Message
+        * Archive
+        * Pin
+        * Mute
+        * Star
+        * DeleteChat
+        * ClearChat
+        * MarkChatAsRead
+        * DeleteForMe
+        * Contact
+        * PushName
+        * BusinessName
+        * LabelEdit
+        * LabelAssociationChat
+        * LabelAssociationMessage
+        * PollVote
+        * CallReject
+        * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
         * HistorySync
         * ChatPresence
         * All (subscribes to all event types)
+
+        Chat/contact change events marked FromFullSync are excluded. All includes
+        the new event types. Group-scoped changes respect WUZAPI_IGNORE_GROUP_EVENTS.
+        With WUZAPI_SKIP_CONTACTS, PushName and BusinessName are normally absent;
+        live Contact/settings events may still be delivered. Forwarding a deletion
+        or clear event does not itself remove WuzAPI local message history.
       security:
         - ApiKeyAuth: []
       responses:
@@ -710,11 +779,34 @@ paths:
         The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
         * Message
+        * Archive
+        * Pin
+        * Mute
+        * Star
+        * DeleteChat
+        * ClearChat
+        * MarkChatAsRead
+        * DeleteForMe
+        * Contact
+        * PushName
+        * BusinessName
+        * LabelEdit
+        * LabelAssociationChat
+        * LabelAssociationMessage
+        * PollVote
+        * CallReject
+        * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
         * HistorySync
         * ChatPresence
         * All (subscribes to all event types)
+
+        Chat/contact change events marked FromFullSync are excluded. All includes
+        the new event types. Group-scoped changes respect WUZAPI_IGNORE_GROUP_EVENTS.
+        With WUZAPI_SKIP_CONTACTS, PushName and BusinessName are normally absent;
+        live Contact/settings events may still be delivered. Forwarding a deletion
+        or clear event does not itself remove WuzAPI local message history.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -756,11 +848,34 @@ paths:
         The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
         * Message
+        * Archive
+        * Pin
+        * Mute
+        * Star
+        * DeleteChat
+        * ClearChat
+        * MarkChatAsRead
+        * DeleteForMe
+        * Contact
+        * PushName
+        * BusinessName
+        * LabelEdit
+        * LabelAssociationChat
+        * LabelAssociationMessage
+        * PollVote
+        * CallReject
+        * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
         * HistorySync
         * ChatPresence
         * All (subscribes to all event types)
+
+        Chat/contact change events marked FromFullSync are excluded. All includes
+        the new event types. Group-scoped changes respect WUZAPI_IGNORE_GROUP_EVENTS.
+        With WUZAPI_SKIP_CONTACTS, PushName and BusinessName are normally absent;
+        live Contact/settings events may still be delivered. Forwarding a deletion
+        or clear event does not itself remove WuzAPI local message history.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1387,7 +1502,12 @@ paths:
       tags:
         - User
       summary: Gets all contacts for the account
-      description: Gets complete list of contacts for the connected account
+      description: >-
+        Gets the contact map for the connected account. Returns an empty map
+        when WUZAPI_SKIP_CONTACTS=true or -skipcontacts is enabled; existing
+        stored rows are not deleted. With this option, status broadcasts using
+        all-contacts or contact-exclusion privacy cannot resolve recipients from
+        the discarded address book and can reach only the linked account.
       security:
         - ApiKeyAuth: []
       responses:
@@ -1908,28 +2028,6 @@ paths:
           application/json:
             schema:
               $ref: '#/definitions/MessageDocument'
-
-      responses:
-        200:
-          description: Response
-          content:
-            application/json:
-              schema:
-                example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
-  /chat/send/template:
-    post:
-      tags:
-        - Chat 
-      summary: Sends a template message 
-      description: Sends a template message, that can contain quick reply buttons, url buttons and call buttons
-      security:
-        - ApiKeyAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/definitions/MessageTemplate'
 
       responses:
         200:
@@ -3796,12 +3894,12 @@ definitions:
         type: boolean
   DownloadMedia:
     type: object
-    required:
-      - Url
-      - MediaKey
-      - Mimetype
-      - FileSHA256
-      - FileLength
+    description: >-
+      Provide DirectPath or Url. DirectPath takes precedence; otherwise the path
+      and query are derived from Url. Encrypted media requires MediaKey,
+      FileEncSHA256 and FileSHA256. For unencrypted Channel/Newsletter media,
+      omit MediaKey and FileEncSHA256 or pass empty strings. FileSHA256 is
+      optional for unencrypted media and is verified when supplied.
     properties:
       Url:
         type: string
@@ -3811,6 +3909,7 @@ definitions:
         type: string
       Mimetype:
         type: string
+        description: MIME type used in the returned data URL.
       FileEncSHA256:
         type: string
       FileSHA256:
