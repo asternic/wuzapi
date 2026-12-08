@@ -6,9 +6,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"strings"
 	"testing"
+	"time"
+
+	"github.com/jmoiron/sqlx"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/gorilla/mux"
@@ -237,45 +238,129 @@ func TestEditUserS3ConfigUpdatesUserInfoCache(t *testing.T) {
 }
 
 func TestWmiauS3FallbackQueryUsesDialectSafeBoolean(t *testing.T) {
-	raw, err := os.ReadFile("wmiau.go")
-	if err != nil {
-		t.Fatalf("read wmiau.go: %v", err)
-	}
-	if strings.Contains(string(raw), "s3_enabled = 1") {
-		t.Fatal("wmiau.go still compares boolean column s3_enabled to integer 1 (breaks PostgreSQL)")
-	}
-	if strings.Contains(loadUserS3DeliverySQL, "= 1") {
-		t.Fatalf("loadUserS3DeliverySQL compares boolean to integer: %s", loadUserS3DeliverySQL)
-	}
+	historyDrivers(t, func(t *testing.T, db *sqlx.DB) {
+		if err := initializeSchema(db); err != nil {
+			t.Fatal(err)
+		}
+		s := &server{db: db}
+		if _, err := s.db.Exec(
+			"INSERT INTO users (id, name, token, webhook, jid, qrcode, events, proxy_url, s3_enabled, media_delivery) VALUES ($1, 'On', 'tok-on', '', '', '', '', '', true, 's3')",
+			"s3-on",
+		); err != nil {
+			t.Fatalf("insert s3-on: %v", err)
+		}
+		if _, err := s.db.Exec(
+			"INSERT INTO users (id, name, token, webhook, jid, qrcode, events, proxy_url, s3_enabled, media_delivery) VALUES ($1, 'Off', 'tok-off', '', '', '', '', '', false, NULL)",
+			"s3-off",
+		); err != nil {
+			t.Fatalf("insert s3-off: %v", err)
+		}
 
-	s := makeTestServer(t)
-	if _, err := s.db.Exec(
-		"INSERT INTO users (id, name, token, webhook, jid, qrcode, events, proxy_url, s3_enabled, media_delivery) VALUES ($1, 'On', 'tok-on', '', '', '', '', '', true, 's3')",
-		"s3-on",
-	); err != nil {
-		t.Fatalf("insert s3-on: %v", err)
-	}
-	if _, err := s.db.Exec(
-		"INSERT INTO users (id, name, token, webhook, jid, qrcode, events, proxy_url, s3_enabled, media_delivery) VALUES ($1, 'Off', 'tok-off', '', '', '', '', '', false, NULL)",
-		"s3-off",
-	); err != nil {
-		t.Fatalf("insert s3-off: %v", err)
-	}
+		var cfg struct {
+			Enabled       string `db:"s3_enabled"`
+			MediaDelivery string `db:"media_delivery"`
+		}
+		if err := s.db.Get(&cfg, loadUserS3DeliverySQL, "s3-on"); err != nil {
+			t.Fatalf("loadUserS3DeliverySQL(s3-on): %v", err)
+		}
+		if cfg.Enabled != "true" || cfg.MediaDelivery != "s3" {
+			t.Fatalf("s3-on got %+v, want true/s3", cfg)
+		}
+		if err := s.db.Get(&cfg, loadUserS3DeliverySQL, "s3-off"); err != nil {
+			t.Fatalf("loadUserS3DeliverySQL(s3-off): %v", err)
+		}
+		if cfg.Enabled != "false" || cfg.MediaDelivery != "base64" {
+			t.Fatalf("s3-off got %+v, want false/base64", cfg)
+		}
+	})
+}
 
-	var cfg struct {
-		Enabled       string `db:"s3_enabled"`
-		MediaDelivery string `db:"media_delivery"`
-	}
-	if err := s.db.Get(&cfg, loadUserS3DeliverySQL, "s3-on"); err != nil {
-		t.Fatalf("loadUserS3DeliverySQL(s3-on): %v", err)
-	}
-	if cfg.Enabled != "true" || cfg.MediaDelivery != "s3" {
-		t.Fatalf("s3-on got %+v, want true/s3", cfg)
-	}
-	if err := s.db.Get(&cfg, loadUserS3DeliverySQL, "s3-off"); err != nil {
-		t.Fatalf("loadUserS3DeliverySQL(s3-off): %v", err)
-	}
-	if cfg.Enabled != "false" || cfg.MediaDelivery != "base64" {
-		t.Fatalf("s3-off got %+v, want false/base64", cfg)
+// S3 handlers must serialize with cache fills/invalidation and patch the latest
+// entry instead of replacing it with the authenticated request's snapshot.
+func TestDeleteS3ConfigRespectsCacheSynchronization(t *testing.T) {
+	for _, invalidate := range []bool{false, true} {
+		name := "preserve-current-fields"
+		if invalidate {
+			name = "preserve-invalidation"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := makeTestServer(t)
+			s.db.SetMaxOpenConns(1)
+			const id, token = "s3-sync-user", "s3-sync-token"
+			seedClientHistory(t, s, id, token, 100)
+			if _, err := s.db.Exec("UPDATE users SET s3_enabled=true, media_delivery='s3' WHERE id=$1", id); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, found, err := s.cachedUserInfo(context.Background(), token)
+			if err != nil || !found {
+				t.Fatalf("cache load: found=%t err=%v", found, err)
+			}
+			t.Cleanup(func() { deleteCachedUserInfo(token); GetS3Manager().RemoveClient(id) })
+			req := httptest.NewRequest(http.MethodDelete, "/session/s3/config", nil)
+			req = req.WithContext(context.WithValue(req.Context(), "userinfo", snapshot))
+			rec := httptest.NewRecorder()
+			mu := userInfoCacheLock(token)
+			mu.Lock()
+			locked := true
+			defer func() {
+				if locked {
+					mu.Unlock()
+				}
+			}()
+			done := make(chan struct{})
+			go func() { defer close(done); s.DeleteS3Config()(rec, req) }()
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				var enabled bool
+				if err := s.db.Get(&enabled, "SELECT s3_enabled FROM users WHERE id=$1", id); err != nil {
+					t.Fatal(err)
+				}
+				if !enabled {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("handler did not update database")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			select {
+			case <-done:
+				t.Fatal("S3 handler bypassed cache synchronization")
+			case <-time.After(20 * time.Millisecond):
+			}
+			// Model a mutation already holding the token lock while the handler waits.
+			if invalidate {
+				userinfocache.Delete(token)
+			} else {
+				userinfocache.Set(token, Values{m: map[string]string{"Id": id, "Token": token, "Qrcode": "new-qr", "Jid": "111@lid", "Webhook": "https://example.com/new"}}, cache.NoExpiration)
+			}
+			mu.Unlock()
+			locked = false
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("handler did not finish")
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+			}
+			current, found := userinfocache.Get(token)
+			if invalidate {
+				if found {
+					t.Fatal("S3 handler recreated invalidated entry")
+				}
+			} else {
+				if !found {
+					t.Fatal("missing cache entry")
+				}
+				v := current.(Values)
+				if v.Get("Qrcode") != "new-qr" || v.Get("Jid") != "111@lid" || v.Get("Webhook") != "https://example.com/new" || v.Get("S3Enabled") != "false" || v.Get("MediaDelivery") != "base64" {
+					t.Fatal("S3 handler lost current fields or failed to clear S3")
+				}
+			}
+			if snapshot.Get("S3Enabled") != "true" {
+				t.Fatal("request snapshot mutated")
+			}
+		})
 	}
 }

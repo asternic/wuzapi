@@ -23,7 +23,6 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/nfnt/resize"
-	"github.com/patrickmn/go-cache"
 	"github.com/rs/zerolog/log"
 	"github.com/vincent-petithory/dataurl"
 	"go.mau.fi/whatsmeow"
@@ -140,78 +139,20 @@ func (s *server) authadmin(next http.Handler) http.Handler {
 
 func (s *server) authalice(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-
-		var ctx context.Context
-		txtid := ""
-		name := ""
-		webhook := ""
-		jid := ""
-		events := ""
-		proxy_url := ""
-		qrcode := ""
-		var hasHmac bool
-
-		// Get token from headers or uri parameters
 		token := r.Header.Get("token")
 		if token == "" {
 			token = strings.Join(r.URL.Query()["token"], "")
 		}
-
-		myuserinfo, found := userinfocache.Get(token)
-		if !found {
-			log.Info().Msg("Looking for user information in DB")
-			// Checks DB from matching user and store user values in context
-			rows, err := s.db.Query("SELECT id,name,webhook,jid,events,proxy_url,qrcode,history,hmac_key IS NOT NULL AND length(hmac_key) > 0,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END,COALESCE(media_delivery, 'base64') FROM users WHERE token=$1 LIMIT 1", token)
-			if err != nil {
-				s.Respond(w, r, http.StatusInternalServerError, err)
-				return
-			}
-			defer rows.Close()
-			var history sql.NullInt64
-			var s3Enabled, mediaDelivery string
-			for rows.Next() {
-				err = rows.Scan(&txtid, &name, &webhook, &jid, &events, &proxy_url, &qrcode, &history, &hasHmac, &s3Enabled, &mediaDelivery)
-				if err != nil {
-					s.Respond(w, r, http.StatusInternalServerError, err)
-					return
-				}
-				historyStr := "0"
-				if history.Valid {
-					historyStr = fmt.Sprintf("%d", history.Int64)
-				}
-
-				// Debug logging for history value
-				log.Debug().Str("userId", txtid).Bool("historyValid", history.Valid).Int64("historyValue", history.Int64).Str("historyStr", historyStr).Msg("User authentication - history debug")
-
-				v := Values{map[string]string{
-					"Id":            txtid,
-					"Name":          name,
-					"Jid":           jid,
-					"Webhook":       webhook,
-					"Token":         token,
-					"Proxy":         proxy_url,
-					"Events":        events,
-					"Qrcode":        qrcode,
-					"History":       historyStr,
-					"HasHmac":       strconv.FormatBool(hasHmac),
-					"S3Enabled":     s3Enabled,
-					"MediaDelivery": mediaDelivery,
-				}}
-
-				userinfocache.Set(token, v, cache.NoExpiration)
-				log.Info().Str("name", name).Msg("User info name from DB")
-				ctx = context.WithValue(r.Context(), "userinfo", v)
-			}
-		} else {
-			ctx = context.WithValue(r.Context(), "userinfo", myuserinfo)
-			log.Info().Str("name", myuserinfo.(Values).Get("name")).Msg("User info name from Cache")
-			txtid = myuserinfo.(Values).Get("Id")
+		info, found, err := s.cachedUserInfo(r.Context(), token)
+		if err != nil {
+			s.Respond(w, r, http.StatusInternalServerError, err)
+			return
 		}
-
-		if txtid == "" {
+		if !found || info.Get("Id") == "" {
 			s.Respond(w, r, http.StatusUnauthorized, errors.New("unauthorized"))
 			return
 		}
+		ctx := context.WithValue(r.Context(), "userinfo", info)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -272,8 +213,7 @@ func (s *server) Connect() http.HandlerFunc {
 		if err := s.db.QueryRow("SELECT jid FROM users WHERE id = $1", txtid).Scan(&dbJid); err == nil && dbJid != "" {
 			jid = dbJid
 			if jid != userInfo.Get("Jid") {
-				v := updateUserInfo(userInfo, "Jid", jid)
-				userinfocache.Set(token, v, cache.NoExpiration)
+				updateCachedUserInfo(token, map[string]string{"Jid": jid})
 			}
 		}
 
@@ -305,8 +245,7 @@ func (s *server) Connect() http.HandlerFunc {
 				log.Warn().Msg("Could not set events in users table")
 			} else {
 				log.Info().Str("events", eventstring).Msg("Setting subscribed events")
-				v := updateUserInfo(r.Context().Value("userinfo"), "Events", eventstring)
-				userinfocache.Set(token, v, cache.NoExpiration)
+				updateCachedUserInfo(token, map[string]string{"Events": eventstring})
 			}
 		} else {
 			log.Info().Str("events", eventstring).Msg("Preserving existing subscribed events")
@@ -390,8 +329,7 @@ func (s *server) Disconnect() http.HandlerFunc {
 			} else {
 				log.Info().Str("txtid", txtid).Bool("clearedEvents", clearEvents).Msg("Update DB on disconnection")
 				if clearEvents {
-					v := updateUserInfo(r.Context().Value("userinfo"), "Events", "")
-					userinfocache.Set(token, v, cache.NoExpiration)
+					updateCachedUserInfo(token, map[string]string{"Events": ""})
 				}
 			}
 
@@ -474,9 +412,7 @@ func (s *server) DeleteWebhook() http.HandlerFunc {
 		}
 
 		// Update the user info cache
-		v := updateUserInfo(r.Context().Value("userinfo"), "Webhook", "")
-		v = updateUserInfo(v, "Events", "")
-		userinfocache.Set(token, v, cache.NoExpiration)
+		updateCachedUserInfo(token, map[string]string{"Webhook": "", "Events": ""})
 
 		response := map[string]interface{}{"Details": "Webhook and events deleted successfully"}
 		responseJson, err := json.Marshal(response)
@@ -546,9 +482,11 @@ func (s *server) UpdateWebhook() http.HandlerFunc {
 			return
 		}
 
-		v := updateUserInfo(r.Context().Value("userinfo"), "Webhook", webhook)
-		v = updateUserInfo(v, "Events", eventstring)
-		userinfocache.Set(token, v, cache.NoExpiration)
+		fields := map[string]string{"Webhook": webhook}
+		if len(t.Events) > 0 {
+			fields["Events"] = eventstring
+		}
+		updateCachedUserInfo(token, fields)
 
 		response := map[string]interface{}{"webhook": webhook, "events": validEvents, "active": t.Active}
 		responseJson, err := json.Marshal(response)
@@ -614,9 +552,11 @@ func (s *server) SetWebhook() http.HandlerFunc {
 			return
 		}
 
-		v := updateUserInfo(r.Context().Value("userinfo"), "Webhook", webhook)
-		v = updateUserInfo(v, "Events", eventstring)
-		userinfocache.Set(token, v, cache.NoExpiration)
+		fields := map[string]string{"Webhook": webhook}
+		if len(t.Events) > 0 {
+			fields["Events"] = eventstring
+		}
+		updateCachedUserInfo(token, fields)
 
 		response := map[string]interface{}{"webhook": webhook}
 		responseJson, err := json.Marshal(response)
@@ -818,8 +758,7 @@ func (s *server) resolveSessionJID(ctx context.Context, txtid string, waClient *
 			if resolved != userInfo.Get("Jid") {
 				token := userInfo.Get("Token")
 				if token != "" {
-					v := updateUserInfo(userInfo, "Jid", resolved)
-					userinfocache.Set(token, v, cache.NoExpiration)
+					updateCachedUserInfo(token, map[string]string{"Jid": resolved})
 				}
 				query := s.db.Rebind("UPDATE users SET jid=? WHERE id=?")
 				if _, err := s.db.Exec(query, resolved, txtid); err != nil {
@@ -840,6 +779,12 @@ func (s *server) resolveSessionJID(ctx context.Context, txtid string, waClient *
 
 // PasskeyResponse receives a WebAuthn response from the frontend and sends it to WhatsApp
 func (s *server) PasskeyResponse() http.HandlerFunc {
+	return s.passkeyResponseHandler(func(ctx context.Context, client *whatsmeow.Client, resp *types.WebAuthnResponse) error {
+		return client.SendPasskeyResponse(ctx, resp)
+	})
+}
+
+func (s *server) passkeyResponseHandler(send func(context.Context, *whatsmeow.Client, *types.WebAuthnResponse) error) http.HandlerFunc {
 	type passkeyResponseStruct struct {
 		Response *types.WebAuthnResponse `json:"response"`
 	}
@@ -877,7 +822,7 @@ func (s *server) PasskeyResponse() http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		err = state.Client.SendPasskeyResponse(ctx, t.Response)
+		err = send(ctx, state.Client, t.Response)
 		if err != nil {
 			log.Error().Err(err).Str("userID", txtid).Msg("Failed to send passkey response")
 			s.Respond(w, r, http.StatusInternalServerError, err)
@@ -885,7 +830,7 @@ func (s *server) PasskeyResponse() http.HandlerFunc {
 		}
 
 		log.Info().Str("userID", txtid).Msg("Passkey response sent successfully")
-		s.Respond(w, r, http.StatusOK, map[string]interface{}{"status": "passkey_response_sent"})
+		s.Respond(w, r, http.StatusOK, `{"status":"passkey_response_sent"}`)
 	}
 }
 
@@ -894,6 +839,12 @@ func (s *server) PasskeyResponse() http.HandlerFunc {
 // confirmation step does not require exclusive ownership of the state — the
 // state is only removed after a successful SendPasskeyConfirmation call.
 func (s *server) PasskeyConfirm() http.HandlerFunc {
+	return s.passkeyConfirmHandler(func(ctx context.Context, client *whatsmeow.Client) error {
+		return client.SendPasskeyConfirmation(ctx)
+	})
+}
+
+func (s *server) passkeyConfirmHandler(send func(context.Context, *whatsmeow.Client) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
@@ -906,7 +857,7 @@ func (s *server) PasskeyConfirm() http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		err := state.Client.SendPasskeyConfirmation(ctx)
+		err := send(ctx, state.Client)
 		if err != nil {
 			log.Error().Err(err).Str("userID", txtid).Msg("Failed to send passkey confirmation")
 			s.Respond(w, r, http.StatusInternalServerError, err)
@@ -917,7 +868,7 @@ func (s *server) PasskeyConfirm() http.HandlerFunc {
 		deletePendingPasskey(txtid)
 
 		log.Info().Str("userID", txtid).Msg("Passkey confirmation sent successfully")
-		s.Respond(w, r, http.StatusOK, map[string]interface{}{"status": "passkey_confirmed"})
+		s.Respond(w, r, http.StatusOK, `{"status":"passkey_confirmed"}`)
 	}
 }
 
@@ -1248,6 +1199,7 @@ func (s *server) SendAudio() http.HandlerFunc {
 		Id            string
 		PTT           *bool  `json:"ptt,omitempty"`
 		MimeType      string `json:"mimetype,omitempty"`
+		Convert       *bool  `json:"convert,omitempty"` // default true; false sends the bytes unchanged
 		Seconds       uint32
 		Waveform      []byte
 		ContextInfo   waE2E.ContextInfo
@@ -1339,6 +1291,24 @@ func (s *server) SendAudio() http.HandlerFunc {
 			} else {
 				mime = "audio/mpeg"
 			}
+		}
+
+		// convert browser recordings (WebM, MP4/AAC...) to Ogg/Opus and fill
+		// duration/waveform so voice notes play and look native on phones.
+		prepared, err := prepareOutgoingAudio(r.Context(), media, ptt, t.Convert == nil || *t.Convert)
+		if err != nil {
+			s.Respond(w, r, http.StatusUnprocessableEntity, err)
+			return
+		}
+		if prepared.Media != nil {
+			defer prepared.Media.Close()
+			media, mime = prepared.Media, prepared.Mime
+		}
+		if t.Seconds == 0 {
+			t.Seconds = prepared.Seconds
+		}
+		if len(t.Waveform) == 0 {
+			t.Waveform = prepared.Waveform
 		}
 
 		uploaded, err = uploadMedia(r.Context(), client, media, whatsmeow.MediaAudio)
@@ -1784,6 +1754,7 @@ func (s *server) SendVideo() http.HandlerFunc {
 		Id            string
 		JPEGThumbnail []byte
 		MimeType      string
+		Convert       *bool `json:"convert,omitempty"` // default true; false sends the bytes unchanged
 		ContextInfo   waE2E.ContextInfo
 		MentionAll    bool
 		QuotedMessage *waE2E.Message `json:"QuotedMessage,omitempty"`
@@ -1852,6 +1823,22 @@ func (s *server) SendVideo() http.HandlerFunc {
 			return
 		}
 
+		// WebM/MOV/HEVC from browsers and iPhones become MP4 (H.264/AAC).
+		prepared, err := prepareOutgoingVideo(r.Context(), media, t.Convert == nil || *t.Convert)
+		if err != nil {
+			s.Respond(w, r, http.StatusUnprocessableEntity, err)
+			return
+		}
+		if prepared.Media != nil {
+			defer prepared.Media.Close()
+			media, sniffed, t.MimeType = prepared.Media, videoMime, ""
+		}
+		if len(t.JPEGThumbnail) == 0 && prepared.Seconds > 0 {
+			if thumb, err := videoThumbnail(r.Context(), media.Path); err == nil {
+				t.JPEGThumbnail = thumb
+			}
+		}
+
 		uploaded, err = uploadMedia(r.Context(), clientManager.GetWhatsmeowClient(txtid), media, whatsmeow.MediaVideo)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("failed to upload file: %v", err)))
@@ -1874,6 +1861,12 @@ func (s *server) SendVideo() http.HandlerFunc {
 			FileLength:    proto.Uint64(uint64(media.Size)),
 			JPEGThumbnail: t.JPEGThumbnail,
 		}}
+		if prepared.Seconds > 0 {
+			msg.VideoMessage.Seconds = proto.Uint32(prepared.Seconds)
+		}
+		if prepared.Width > 0 && prepared.Height > 0 {
+			msg.VideoMessage.Width, msg.VideoMessage.Height = proto.Uint32(prepared.Width), proto.Uint32(prepared.Height)
+		}
 
 		if t.ContextInfo.StanzaID != nil {
 			var qm *waE2E.Message
@@ -2219,7 +2212,7 @@ func (s *server) SendButtons() http.HandlerFunc {
 	}
 
 	type sendButtonsStruct struct {
-		Envelope string `json:"Envelope,omitempty"`
+		Envelope      string            `json:"Envelope,omitempty"`
 		Phone         string            `json:"Phone"`
 		Body          string            `json:"Body"`
 		Text          string            `json:"text"`
@@ -6407,6 +6400,9 @@ func (s *server) EditUser() http.HandlerFunc {
 
 		// Handle S3 config
 		if user.S3Config != nil {
+			if user.S3Config.MediaDelivery == "" {
+				user.S3Config.MediaDelivery = "base64"
+			}
 			addField("s3_enabled", user.S3Config.Enabled, true)
 			addField("s3_endpoint", user.S3Config.Endpoint, true)
 			addField("s3_region", user.S3Config.Region, true)
@@ -6466,51 +6462,38 @@ func (s *server) EditUser() http.HandlerFunc {
 			}
 		}
 
-		// Update userinfo cache for any modified fields
-		// First, get the current user token to find the cache entry
-		var currentToken string
-		err := s.db.Get(&currentToken, "SELECT token FROM users WHERE id = $1", userID)
-		if err != nil {
-			log.Error().Err(err).Str("userID", userID).Msg("Failed to get user token for cache update")
+		if user.Token != "" {
+			invalidateCachedUserInfo(userID)
 		} else {
-			// Get current cached userinfo if it exists
-			if cachedUserInfo, found := userinfocache.Get(currentToken); found {
-				updatedUserInfo := cachedUserInfo.(Values)
-
-				// Update cache fields that were modified
+			var currentToken string
+			if err := s.db.Get(&currentToken, "SELECT token FROM users WHERE id = $1", userID); err != nil {
+				log.Error().Err(err).Str("userID", userID).Msg("Failed to find cache entry after edit")
+			} else {
+				fields := map[string]string{}
 				if user.Name != "" {
-					updatedUserInfo = updateUserInfo(updatedUserInfo, "Name", user.Name).(Values)
-				}
-				if user.Token != "" {
-					// If token changed, we need to update the cache key
-					updatedUserInfo = updateUserInfo(updatedUserInfo, "Token", user.Token).(Values)
-					// Remove old cache entry and add new one with new token
-					userinfocache.Delete(currentToken)
-					currentToken = user.Token
+					fields["Name"] = user.Name
 				}
 				if user.Webhook != "" {
-					updatedUserInfo = updateUserInfo(updatedUserInfo, "Webhook", user.Webhook).(Values)
+					fields["Webhook"] = user.Webhook
 				}
 				if user.Events != "" {
-					updatedUserInfo = updateUserInfo(updatedUserInfo, "Events", user.Events).(Values)
+					fields["Events"] = user.Events
 				}
 				if user.History != 0 {
-					updatedUserInfo = updateUserInfo(updatedUserInfo, "History", strconv.Itoa(user.History)).(Values)
+					fields["History"] = strconv.Itoa(user.History)
 				}
 				if user.ProxyConfig != nil {
+					fields["Proxy"] = ""
 					if user.ProxyConfig.Enabled {
-						updatedUserInfo = updateUserInfo(updatedUserInfo, "Proxy", user.ProxyConfig.ProxyURL).(Values)
-					} else {
-						updatedUserInfo = updateUserInfo(updatedUserInfo, "Proxy", "").(Values)
+						fields["Proxy"] = user.ProxyConfig.ProxyURL
 					}
 				}
 				if user.S3Config != nil {
-					updatedUserInfo = applyS3ConfigToUserInfo(updatedUserInfo, user.S3Config)
+					for key, value := range s3UserInfoFields(user.S3Config) {
+						fields[key] = value
+					}
 				}
-
-				// Update the cache
-				userinfocache.Set(currentToken, updatedUserInfo, cache.NoExpiration)
-				log.Info().Str("userID", userID).Msg("User info cache updated after edit")
+				updateCachedUserInfo(currentToken, fields)
 			}
 		}
 
@@ -6560,6 +6543,7 @@ func (s *server) DeleteUser() http.HandlerFunc {
 			})
 			return
 		}
+		invalidateCachedUserInfo(userID)
 		s.respondWithJSON(w, http.StatusOK, map[string]interface{}{
 			"code":    http.StatusOK,
 			"data":    map[string]string{"id": userID},
@@ -6626,8 +6610,8 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 		defer releaseSessionDeletion(id)
 
 		// Get user info before deletion
-		var uname, jid, token string
-		err = s.db.QueryRow("SELECT name, jid, token FROM users WHERE id = $1", id).Scan(&uname, &jid, &token)
+		var uname, jid string
+		err = s.db.QueryRow("SELECT name, jid FROM users WHERE id = $1", id).Scan(&uname, &jid)
 		if err != nil {
 			log.Error().Err(err).Str("id", id).Msg("problem retrieving user information")
 			// Continue anyway since we have the ID
@@ -6692,7 +6676,7 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 		clientManager.DeleteWhatsmeowClient(id)
 		clientManager.DeleteMyClient(id)
 		clientManager.DeleteHTTPClient(id)
-		userinfocache.Delete(token)
+		invalidateCachedUserInfo(id)
 		signalKill(id)
 
 		// 5. Remove media files
@@ -6740,20 +6724,23 @@ func (s *server) Respond(w http.ResponseWriter, r *http.Request, status int, dat
 	if err, ok := data.(error); ok {
 		dataenvelope["error"] = err.Error()
 		dataenvelope["success"] = false
-	} else {
+	} else if str, ok := data.(string); ok {
 		// Try to unmarshal into a map first
 		var mydata map[string]interface{}
-		if err := json.Unmarshal([]byte(data.(string)), &mydata); err == nil {
+		if err := json.Unmarshal([]byte(str), &mydata); err == nil {
 			dataenvelope["data"] = mydata
 		} else {
 			// If unmarshaling into a map fails, try as a slice
 			var mySlice []interface{}
-			if err := json.Unmarshal([]byte(data.(string)), &mySlice); err == nil {
+			if err := json.Unmarshal([]byte(str), &mySlice); err == nil {
 				dataenvelope["data"] = mySlice
 			} else {
 				log.Error().Str("error", fmt.Sprintf("%v", err)).Msg("error unmarshalling JSON")
 			}
 		}
+		dataenvelope["success"] = true
+	} else {
+		dataenvelope["data"] = data
 		dataenvelope["success"] = true
 	}
 
@@ -6839,6 +6826,9 @@ func validateMessageFields(ctx context.Context, client *whatsmeow.Client, phone 
 	if err != nil {
 		return types.EmptyJID, err
 	}
+	if client != nil && client.IsConnected() && !strings.ContainsRune(phone, '@') {
+		recipient = resolveBrazilianNumber(ctx, client.IsOnWhatsApp, recipient)
+	}
 
 	if stanzaid != nil {
 		if participant == nil {
@@ -6888,10 +6878,7 @@ func (s *server) SetHistory() http.HandlerFunc {
 			return
 		}
 		if config.History != nil {
-			if cached, found := userinfocache.Get(info.Get("Token")); found {
-				updated := updateUserInfo(cached, "History", strconv.Itoa(*config.History))
-				userinfocache.Set(info.Get("Token"), updated, cache.NoExpiration)
-			}
+			updateCachedUserInfo(info.Get("Token"), map[string]string{"History": strconv.Itoa(*config.History)})
 		}
 		var saved struct {
 			History int `db:"history" json:"History"`
@@ -6958,13 +6945,7 @@ func (s *server) SetProxy() http.HandlerFunc {
 			}
 
 			token := r.Context().Value("userinfo").(Values).Get("Token")
-			if cachedUserInfo, found := userinfocache.Get(token); found {
-				updatedUserInfo := cachedUserInfo.(Values)
-				// Update proxy in cache
-				updatedUserInfo = updateUserInfo(updatedUserInfo, "Proxy", "").(Values)
-				userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
-				log.Info().Str("userID", txtid).Msg("User info cache updated with Proxy configuration")
-			}
+			updateCachedUserInfo(token, map[string]string{"Proxy": ""})
 
 			response := map[string]interface{}{"Details": "Proxy disabled successfully"}
 			responseJson, err := json.Marshal(response)
@@ -7000,13 +6981,7 @@ func (s *server) SetProxy() http.HandlerFunc {
 		}
 
 		token := r.Context().Value("userinfo").(Values).Get("Token")
-		if cachedUserInfo, found := userinfocache.Get(token); found {
-			updatedUserInfo := cachedUserInfo.(Values)
-			// Update proxy in cache
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "Proxy", t.ProxyURL).(Values)
-			userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
-			log.Info().Str("userID", txtid).Msg("User info cache updated with Proxy configuration")
-		}
+		updateCachedUserInfo(token, map[string]string{"Proxy": t.ProxyURL})
 
 		response := map[string]interface{}{
 			"Details":           "Proxy configured successfully",
@@ -7105,24 +7080,13 @@ func (s *server) ConfigureS3() http.HandlerFunc {
 
 		// Update userinfocache with S3 configuration
 		token := r.Context().Value("userinfo").(Values).Get("Token")
-		if cachedUserInfo, found := userinfocache.Get(token); found {
-			updatedUserInfo := cachedUserInfo.(Values)
-
-			// Update S3-related fields in cache
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3Enabled", strconv.FormatBool(t.Enabled)).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3Endpoint", t.Endpoint).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3Region", t.Region).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3Bucket", t.Bucket).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3AccessKey", t.AccessKey).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3SecretKey", t.SecretKey).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3PathStyle", strconv.FormatBool(t.PathStyle)).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3PublicURL", t.PublicURL).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "MediaDelivery", t.MediaDelivery).(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "S3RetentionDays", strconv.Itoa(t.RetentionDays)).(Values)
-
-			userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
-			log.Info().Str("userID", txtid).Msg("User info cache updated with S3 configuration")
-		}
+		updateCachedUserInfo(token, map[string]string{
+			"S3Enabled": strconv.FormatBool(t.Enabled), "S3Endpoint": t.Endpoint,
+			"S3Region": t.Region, "S3Bucket": t.Bucket, "S3AccessKey": t.AccessKey,
+			"S3SecretKey": t.SecretKey, "S3PathStyle": strconv.FormatBool(t.PathStyle),
+			"S3PublicURL": t.PublicURL, "MediaDelivery": t.MediaDelivery,
+			"S3RetentionDays": strconv.Itoa(t.RetentionDays),
+		})
 
 		response := map[string]interface{}{
 			"Details": "S3 configuration saved successfully",
@@ -7274,22 +7238,19 @@ func (s *server) TestS3Connection() http.HandlerFunc {
 	}
 }
 
-func applyS3ConfigToUserInfo(info Values, cfg *S3Config) Values {
+// s3UserInfoFields builds one patch for the atomic cache updater.
+func s3UserInfoFields(cfg *S3Config) map[string]string {
 	mediaDelivery := cfg.MediaDelivery
 	if mediaDelivery == "" {
 		mediaDelivery = "base64"
 	}
-	info = updateUserInfo(info, "S3Enabled", strconv.FormatBool(cfg.Enabled)).(Values)
-	info = updateUserInfo(info, "S3Endpoint", cfg.Endpoint).(Values)
-	info = updateUserInfo(info, "S3Region", cfg.Region).(Values)
-	info = updateUserInfo(info, "S3Bucket", cfg.Bucket).(Values)
-	info = updateUserInfo(info, "S3AccessKey", cfg.AccessKey).(Values)
-	info = updateUserInfo(info, "S3SecretKey", cfg.SecretKey).(Values)
-	info = updateUserInfo(info, "S3PathStyle", strconv.FormatBool(cfg.PathStyle)).(Values)
-	info = updateUserInfo(info, "S3PublicURL", cfg.PublicURL).(Values)
-	info = updateUserInfo(info, "MediaDelivery", mediaDelivery).(Values)
-	info = updateUserInfo(info, "S3RetentionDays", strconv.Itoa(cfg.RetentionDays)).(Values)
-	return info
+	return map[string]string{
+		"S3Enabled": strconv.FormatBool(cfg.Enabled), "S3Endpoint": cfg.Endpoint,
+		"S3Region": cfg.Region, "S3Bucket": cfg.Bucket, "S3AccessKey": cfg.AccessKey,
+		"S3SecretKey": cfg.SecretKey, "S3PathStyle": strconv.FormatBool(cfg.PathStyle),
+		"S3PublicURL": cfg.PublicURL, "MediaDelivery": mediaDelivery,
+		"S3RetentionDays": strconv.Itoa(cfg.RetentionDays),
+	}
 }
 
 // Delete S3 Configuration
@@ -7322,16 +7283,9 @@ func (s *server) DeleteS3Config() http.HandlerFunc {
 
 		// Clear S3 fields in userinfocache so live events stop attempting S3 delivery
 		token := r.Context().Value("userinfo").(Values).Get("Token")
-		if cachedUserInfo, found := userinfocache.Get(token); found {
-			updatedUserInfo := applyS3ConfigToUserInfo(cachedUserInfo.(Values), &S3Config{
-				Enabled:       false,
-				PathStyle:     true,
-				MediaDelivery: "base64",
-				RetentionDays: 30,
-			})
-			userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
-			log.Info().Str("userID", txtid).Msg("User info cache cleared after S3 config deletion")
-		}
+		updateCachedUserInfo(token, s3UserInfoFields(&S3Config{
+			Enabled: false, PathStyle: true, MediaDelivery: "base64", RetentionDays: 30,
+		}))
 
 		response := map[string]interface{}{"Details": "S3 configuration deleted successfully"}
 		responseJson, err := json.Marshal(response)
@@ -7357,7 +7311,7 @@ func (s *server) GetHistory() http.HandlerFunc {
 			// Before returning error, try refreshing the cache in case the DB was updated
 			token := r.Context().Value("userinfo").(Values).Get("Token")
 			log.Info().Str("userId", txtid).Msg("History is 0, invalidating cache and trying fresh DB lookup")
-			userinfocache.Delete(token)
+			deleteCachedUserInfo(token)
 
 			// Re-fetch from database
 			var newHistoryValue sql.NullInt64
@@ -7552,14 +7506,7 @@ func (s *server) ConfigureHmac() http.HandlerFunc {
 			return
 		}
 
-		if cachedUserInfo, found := userinfocache.Get(token); found {
-			updatedUserInfo := cachedUserInfo.(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "HasHmac", "true").(Values)
-			hmacKeyEncrypted := base64.StdEncoding.EncodeToString(encryptedHmacKey)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "HmacKeyEncrypted", hmacKeyEncrypted).(Values)
-			userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
-			log.Info().Str("userID", txtid).Msg("User info cache updated with HMAC configuration")
-		}
+		updateCachedUserInfo(token, map[string]string{"HasHmac": "true", "HmacKeyEncrypted": base64.StdEncoding.EncodeToString(encryptedHmacKey)})
 
 		response := map[string]interface{}{
 			"Details": "HMAC configuration saved successfully",
@@ -7621,13 +7568,7 @@ func (s *server) DeleteHmacConfig() http.HandlerFunc {
 			return
 		}
 
-		if cachedUserInfo, found := userinfocache.Get(token); found {
-			updatedUserInfo := cachedUserInfo.(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "HasHmac", "false").(Values)
-			updatedUserInfo = updateUserInfo(updatedUserInfo, "HmacKeyEncrypted", "").(Values)
-			userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
-			log.Info().Str("userID", txtid).Msg("User info cache updated - HMAC configuration removed")
-		}
+		updateCachedUserInfo(token, map[string]string{"HasHmac": "false", "HmacKeyEncrypted": ""})
 
 		s.respondWithJSON(w, http.StatusOK, map[string]interface{}{
 			"Details": "HMAC configuration deleted successfully",
@@ -8245,5 +8186,17 @@ func (s *server) publishSentMessageEvent(token, userID, txtid string, recipient 
 	}
 
 	// Publish directly to RabbitMQ (bypassing subscription check for sent messages)
-	go sendToGlobalRabbit(jsonData, token, userID)
+	go publishEventToRabbit(jsonData, token, userID)
+
+	// Deliver the same message to the user's webhook as a SendMessage event.
+	// Opt-in: only users subscribed to SendMessage (or All) receive it, so the
+	// existing Message consumers do not see API sends as received messages.
+	if mycli := clientManager.GetMyClient(userID); mycli != nil {
+		hookmap := map[string]interface{}{
+			"type":   "SendMessage",
+			"event":  messageEvent,
+			"source": "api",
+		}
+		safeGo("sendSendMessageEvent", func() { sendEventWithWebHook(mycli, hookmap, "") })
+	}
 }
