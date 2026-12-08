@@ -71,7 +71,7 @@ Response:
 
 *POST /admin/users*
 
-Adds a new user
+Adds a new user. A token must contain a non-whitespace value. Leading and trailing whitespace is removed on creation and token edits. Tokens are unique across all users: a duplicate token returns `409 Conflict`, including concurrent requests. Blank credentials return `401 Unauthorized` on user endpoints even when a legacy database/cache entry exists.
 
 Example Request:
 ```
@@ -130,6 +130,18 @@ You can create a user with optional proxy and S3 storage configuration. All fiel
   - `retentionDays` (integer): Number of days to retain files.
 
 If you omit `proxyConfig` or `s3Config`, the user will be created without proxy or S3 integration, maintaining full backward compatibility.
+
+## Edit User
+
+`PUT /admin/users/{id}` applies a partial admin update. Omit `token` to keep it
+unchanged; a nonempty token value is trimmed and must not consist only of
+whitespace. Reusing another user's token returns `409 Conflict`, and none of the
+other requested fields are applied. Keeping the user's own token is allowed.
+A successful token rotation invalidates the account's cached credentials, so the
+previous token is rejected immediately on subsequent requests.
+
+The SQLite/PostgreSQL unique index enforces this across concurrent creation and
+edit requests. See [upgrade handling for existing duplicate tokens](README.md#user-token-uniqueness-upgrade).
 
 ## Delete User
 
@@ -1456,7 +1468,7 @@ Unpin success:
 
 ## Download Image
 
-Downloads an Image from a message and retrieves it Base64 media encoded. Required request parameters are: Url, MediaKey, Mimetype, FileSHA256 and FileLength
+Downloads an Image from a message and retrieves it Base64 media encoded. Provide `DirectPath` or `Url` (the path is derived from `Url` when `DirectPath` is omitted). Encrypted media requires `MediaKey`, `FileEncSHA256`, and `FileSHA256`. For unencrypted Channel/Newsletter media, omit `MediaKey` and `FileEncSHA256` or pass empty strings; `FileSHA256` is optional and is verified when supplied. `Mimetype` labels the returned data URL. These rules also apply to `/chat/downloadsticker`.
 
 endpoint: _/chat/downloadimage_
 
@@ -1470,7 +1482,7 @@ curl -s -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data 
 
 ## Download Video
 
-Downloads a Video from a message and retrieves it Base64 media encoded. Required request parameters are: Url, MediaKey, Mimetype, FileSHA256 and FileLength
+Downloads a Video from a message and retrieves it Base64 media encoded. Provide `DirectPath` or `Url` (the path is derived from `Url` when `DirectPath` is omitted). Encrypted media requires `MediaKey`, `FileEncSHA256`, and `FileSHA256`. For unencrypted Channel/Newsletter media, omit `MediaKey` and `FileEncSHA256` or pass empty strings; `FileSHA256` is optional and is verified when supplied. `Mimetype` labels the returned data URL. These rules also apply to `/chat/downloadsticker`.
 
 endpoint: _/chat/downloadvideo_
 
@@ -1484,7 +1496,7 @@ curl -s -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data 
 
 ## Download Audio
 
-Downloads an Audio from a message and retrieves it Base64 media encoded. Required request parameters are: Url, MediaKey, Mimetype, FileSHA256 and FileLength
+Downloads an Audio from a message and retrieves it Base64 media encoded. Provide `DirectPath` or `Url` (the path is derived from `Url` when `DirectPath` is omitted). Encrypted media requires `MediaKey`, `FileEncSHA256`, and `FileSHA256`. For unencrypted Channel/Newsletter media, omit `MediaKey` and `FileEncSHA256` or pass empty strings; `FileSHA256` is optional and is verified when supplied. `Mimetype` labels the returned data URL. These rules also apply to `/chat/downloadsticker`.
 
 endpoint: _/chat/downloadaudio_
 
@@ -1498,7 +1510,7 @@ curl -s -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data 
 
 ## Download Document
 
-Downloads a Document from a message and retrieves it Base64 media encoded. Required request parameters are: Url, MediaKey, Mimetype, FileSHA256 and FileLength
+Downloads a Document from a message and retrieves it Base64 media encoded. Provide `DirectPath` or `Url` (the path is derived from `Url` when `DirectPath` is omitted). Encrypted media requires `MediaKey`, `FileEncSHA256`, and `FileSHA256`. For unencrypted Channel/Newsletter media, omit `MediaKey` and `FileEncSHA256` or pass empty strings; `FileSHA256` is optional and is verified when supplied. `Mimetype` labels the returned data URL. These rules also apply to `/chat/downloadsticker`.
 
 endpoint: _/chat/downloaddocument_
 

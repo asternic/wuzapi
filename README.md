@@ -124,6 +124,29 @@ WUZAPI_GLOBAL_ENCRYPTION_KEY=your_32_byte_encryption_key_here
 WUZAPI_GLOBAL_HMAC_KEY=your_global_hmac_key_here
 ```
 
+#### User token uniqueness upgrade
+
+Migration 18 adds a unique index on `users.token` for SQLite and PostgreSQL.
+It does not rotate tokens, delete accounts, or choose an owner for a shared token.
+If any token is duplicated (including an empty token), startup stops before the
+migration is recorded and reports up to 20 affected user IDs without printing tokens.
+
+Before upgrading, identify affected accounts without displaying their credentials:
+
+```sql
+SELECT id FROM users
+WHERE token IN (SELECT token FROM users GROUP BY token HAVING COUNT(*) > 1)
+ORDER BY id;
+```
+
+Assign distinct, nonblank tokens to the affected accounts using the previous
+version's admin update API before the upgrade, or a parameterized database update
+while the service is stopped. Update the affected integrations to use their new
+tokens, then restart; the migration safely retries. Back up the database before
+maintenance. Existing distinct tokens are preserved byte for byte. Authentication
+rejects empty and whitespace-only credentials, including legacy entries in cache.
+Concurrent user creation and token edits that collide return HTTP `409`.
+
 #### Optional Settings
 
 ```
