@@ -1379,7 +1379,12 @@ paths:
       tags:
         - User
       summary: Gets all contacts for the account
-      description: Gets complete list of contacts for the connected account
+      description: >-
+        Gets the contact map for the connected account. Returns an empty map
+        when WUZAPI_SKIP_CONTACTS=true or -skipcontacts is enabled; existing
+        stored rows are not deleted. With this option, status broadcasts using
+        all-contacts or contact-exclusion privacy cannot resolve recipients from
+        the discarded address book and can reach only the linked account.
       security:
         - ApiKeyAuth: []
       responses:
