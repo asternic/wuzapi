@@ -200,7 +200,7 @@ paths:
       tags:
         - Admin
       summary: Create a new user
-      description: Add a new user to the database.
+      description: Add a new user to the database. Tokens are trimmed, must be nonblank and are unique across users, including concurrent create and edit requests.
       security:
         - AdminAuth: []
       requestBody:
@@ -238,6 +238,10 @@ paths:
                     media_delivery: "both"
                     retention_days: 30
                   history: 0
+        '400':
+          description: Invalid payload or empty/whitespace-only token.
+        '409':
+          description: Token already belongs to another user; the user was not created.
   /admin/users/{id}:
     get:
       tags:
@@ -261,6 +265,48 @@ paths:
             application/json:
               schema:
                 example: { "code": 200, "data": [ { "connected": true, "events": "All", "expiration": 0, "id": "bec45bb93cbd24cbec32941ec3c93a12", "jid": "5491155551122:12@s.whatsapp.net", "loggedIn": true, "name": "Some User", "proxy_url": "", "qrcode": "", "token": "d030sl9aDL39sl3075zz", "webhook": "https://some.domain/webhook" } ], "success": true }
+    put:
+      tags:
+        - Admin
+      summary: Edit a user
+      description: >-
+        Applies a partial update. Omit token to retain it. Nonempty token values
+        are trimmed and whitespace-only values are rejected. Token uniqueness
+        is enforced by the database across concurrent creates and edits. A
+        rejected duplicate-token edit applies none of the other fields.
+        Successful token rotation invalidates the previous cached credential.
+      security:
+        - AdminAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                token:
+                  type: string
+                  description: New unique token, or omit to keep the current token.
+                name:
+                  type: string
+              additionalProperties: true
+      responses:
+        '200':
+          description: User updated.
+        '400':
+          description: Invalid payload, whitespace-only token, or no fields to update.
+        '404':
+          description: User not found.
+        '409':
+          description: Token belongs to another user; no fields were changed.
+        '500':
+          description: Database or internal failure.
     delete:
       tags:
         - Admin

@@ -1638,6 +1638,7 @@
                 <h2 class="mb-0">Admin</h2>
             </div>
             <p>Administrative endpoints to manage users and instances.</p>
+            <p>User tokens must be nonblank and unique. Creation and nonempty token edits trim surrounding whitespace. Conflicting concurrent creation or token edits return <code>409</code>; rejected edits do not apply other fields. <code>PUT /admin/users/{id}</code> can rotate a token and immediately invalidates the previous cached credential. User authentication rejects empty and whitespace-only tokens, including legacy cached entries. Migration 18 stops startup if existing tokens are duplicated and reports affected user IDs without changing credentials; assign distinct tokens before retrying the upgrade.</p>
 
             <div class="endpoint">
                 <h3><span class="method get">GET</span> <span class="path">/admin/users</span></h3>

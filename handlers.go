@@ -143,7 +143,7 @@ func (s *server) authalice(next http.Handler) http.Handler {
 		if token == "" {
 			token = strings.Join(r.URL.Query()["token"], "")
 		}
-		if token == "" {
+		if strings.TrimSpace(token) == "" {
 			s.Respond(w, r, http.StatusUnauthorized, errors.New("unauthorized"))
 			return
 		}
@@ -5880,25 +5880,6 @@ func (s *server) AddUser() http.HandlerFunc {
 			}
 		}
 
-		// Check for existing user
-		var count int
-		if err := s.db.Get(&count, "SELECT COUNT(*) FROM users WHERE token = $1", user.Token); err != nil {
-			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
-				"code":    http.StatusInternalServerError,
-				"error":   "database error",
-				"success": false,
-			})
-			return
-		}
-		if count > 0 {
-			s.respondWithJSON(w, http.StatusConflict, map[string]interface{}{
-				"code":    http.StatusConflict,
-				"error":   "user with this token already exists",
-				"success": false,
-			})
-			return
-		}
-
 		// Validate events
 		eventList := strings.Split(user.Events, ",")
 		for _, event := range eventList {
@@ -5935,6 +5916,10 @@ func (s *server) AddUser() http.HandlerFunc {
 			id, user.Name, user.Token, user.Webhook, user.Expiration, user.Events, "", "", user.ProxyConfig.ProxyURL, webhookUseProxy,
 			user.S3Config.Enabled, user.S3Config.Endpoint, user.S3Config.Region, user.S3Config.Bucket, user.S3Config.AccessKey, user.S3Config.SecretKey, user.S3Config.PathStyle, user.S3Config.PublicURL, user.S3Config.MediaDelivery, user.S3Config.RetentionDays, encryptedHmacKey, user.History, user.DaysToSyncHistory,
 		); err != nil {
+			if isUserTokenConflict(err) {
+				s.respondAdminError(w, http.StatusConflict, "user with this token already exists")
+				return
+			}
 			log.Error().Str("error", fmt.Sprintf("%v", err)).Msg("admin DB error")
 			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
 				"code":    http.StatusInternalServerError,
@@ -6068,23 +6053,6 @@ func (s *server) EditUser() http.HandlerFunc {
 				})
 				return
 			}
-			var tokenCount int
-			if err := s.db.Get(&tokenCount, "SELECT COUNT(*) FROM users WHERE token = $1 AND id != $2", user.Token, userID); err != nil {
-				s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
-					"code":    http.StatusInternalServerError,
-					"error":   "database error",
-					"success": false,
-				})
-				return
-			}
-			if tokenCount > 0 {
-				s.respondWithJSON(w, http.StatusConflict, map[string]interface{}{
-					"code":    http.StatusConflict,
-					"error":   "user with this token already exists",
-					"success": false,
-				})
-				return
-			}
 		}
 
 		// Validate events if provided
@@ -6197,6 +6165,10 @@ func (s *server) EditUser() http.HandlerFunc {
 
 		// Execute the update
 		if _, err := s.db.Exec(query, args...); err != nil {
+			if isUserTokenConflict(err) {
+				s.respondAdminError(w, http.StatusConflict, "user with this token already exists")
+				return
+			}
 			log.Error().Str("error", fmt.Sprintf("%v", err)).Msg("admin DB error")
 			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
 				"code":    http.StatusInternalServerError,
