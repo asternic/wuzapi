@@ -547,6 +547,8 @@ Available message types to subscribe to are:
 * HistorySync
 * ChatPresence
 
+Label snapshot events marked `FromFullSync` are skipped, and label associations to group chats respect `WUZAPI_IGNORE_GROUP_EVENTS`.
+
 The chat, message and contact state events listed in the [Webhook](#webhook) section (`Star`, `Pin`, `Archive` and the others) can be subscribed to the same way.
 
 If the session has no proxy and the [proxy pool](#user-content-proxy-pool) is in use, a pool proxy is assigned before connecting. If every pool proxy is at capacity, the request fails with `503` (or connects without a proxy when `WUZAPI_PROXY_POOL_FALLBACK=direct`).

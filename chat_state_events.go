@@ -25,6 +25,12 @@ func appStateFromFullSync(rawEvt any) bool {
 		return evt != nil && evt.FromFullSync
 	case *events.Contact:
 		return evt != nil && evt.FromFullSync
+	case *events.LabelEdit:
+		return evt != nil && evt.FromFullSync
+	case *events.LabelAssociationChat:
+		return evt != nil && evt.FromFullSync
+	case *events.LabelAssociationMessage:
+		return evt != nil && evt.FromFullSync
 	default:
 		return false
 	}

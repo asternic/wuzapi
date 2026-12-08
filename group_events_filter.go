@@ -58,6 +58,10 @@ func shouldDropGroupEvent(rawEvt any) bool {
 		return evt.Message != nil && (evt.Message.IsGroup || isGroupJID(evt.Message.Chat))
 	case *events.BusinessName:
 		return evt.Message != nil && (evt.Message.IsGroup || isGroupJID(evt.Message.Chat))
+	case *events.LabelAssociationChat:
+		return isGroupJID(evt.JID)
+	case *events.LabelAssociationMessage:
+		return isGroupJID(evt.JID)
 	case *events.CallOffer:
 		return !evt.GroupJID.IsEmpty()
 	case *events.CallAccept:

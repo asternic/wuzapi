@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-resty/resty/v2"
 	"github.com/patrickmn/go-cache"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
@@ -107,4 +108,41 @@ func TestAppStateEventsReachTheWebhook(t *testing.T) {
 		client.myEventHandler(&events.Archive{})
 		expectType(t, "Archive")
 	})
+}
+
+func TestAdditionalAppStateEventsRespectExistingFilters(t *testing.T) {
+	output := captureChatStateStdout(t)
+	const token, user = "label-filter-token", "label-filter-user"
+	userinfocache.SetDefault(token, Values{m: map[string]string{"Id": user, "Events": "All"}})
+	t.Cleanup(func() { deleteCachedUserInfo(token) })
+	client := &MyClient{userID: user, token: token, s: &server{mode: Stdio}}
+	direct, group := types.NewJID("111", types.DefaultUserServer), types.NewJID("120363000000000000", types.GroupServer)
+	t.Setenv("WUZAPI_IGNORE_GROUP_EVENTS", "true")
+	for _, tc := range []struct {
+		name  string
+		event any
+		drop  bool
+	}{
+		{"label snapshot", &events.LabelEdit{FromFullSync: true}, true},
+		{"chat label snapshot", &events.LabelAssociationChat{FromFullSync: true}, true},
+		{"message label snapshot", &events.LabelAssociationMessage{FromFullSync: true}, true},
+		{"group chat label", &events.LabelAssociationChat{JID: group}, true},
+		{"group message label", &events.LabelAssociationMessage{JID: group}, true},
+		{"label edit", &events.LabelEdit{}, false},
+		{"direct chat label", &events.LabelAssociationChat{JID: direct}, false},
+		{"direct message label", &events.LabelAssociationMessage{JID: direct}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := chatStateNotification(t, output, client, tc.event)
+			if tc.drop {
+				if len(raw) != 0 {
+					t.Fatalf("filtered label event delivered: %s", raw)
+				}
+				return
+			}
+			if len(raw) == 0 {
+				t.Fatal("non-group label event was dropped")
+			}
+		})
+	}
 }
