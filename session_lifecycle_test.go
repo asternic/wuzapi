@@ -11,6 +11,8 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/jmoiron/sqlx"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
 )
 
 func TestSessionQRNormalClosure(t *testing.T) {
@@ -26,6 +28,23 @@ func TestSessionQRNormalClosure(t *testing.T) {
 	}
 	if _, ok := receiveSessionQR(context.Background(), qr); ok {
 		t.Fatal("closed QR channel reported an event")
+	}
+}
+
+func TestQRPairingFailed(t *testing.T) {
+	client := whatsmeow.NewClient(&store.Device{}, nil)
+	if !qrPairingFailed(false, client) {
+		t.Fatal("a QR channel that closed without success or login was not reported as failed")
+	}
+	if qrPairingFailed(true, client) {
+		t.Fatal("a QR channel that reported success was reported as failed")
+	}
+
+	// A pairing error can come after whatsmeow stored the device ID.
+	id := types.NewJID("123456789", types.DefaultUserServer)
+	client.Store.ID = &id
+	if !qrPairingFailed(false, client) {
+		t.Fatal("a pairing error after the device ID was stored was not reported as failed")
 	}
 }
 

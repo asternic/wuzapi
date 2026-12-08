@@ -58,8 +58,51 @@ func historySpecialMessage(msg *waE2E.Message) (string, string) {
 		return "interactive_response", msg.GetInteractiveResponseMessage().GetBody().GetText()
 	case msg.GetOrderMessage() != nil:
 		return "order", msg.GetOrderMessage().GetOrderTitle()
+	case msg.GetTemplateMessage() != nil:
+		body := templateMessageText(msg.GetTemplateMessage())
+		if body == "" {
+			body = ":template:"
+		}
+		return "template", body
+	case msg.GetListMessage() != nil:
+		body := msg.GetListMessage().GetDescription()
+		if body == "" {
+			body = msg.GetListMessage().GetTitle()
+		}
+		if body == "" {
+			body = ":list:"
+		}
+		return "list", body
+	case msg.GetButtonsMessage() != nil:
+		body := msg.GetButtonsMessage().GetContentText()
+		if body == "" {
+			body = ":buttons:"
+		}
+		return "buttons", body
+	case msg.GetTemplateButtonReplyMessage() != nil:
+		reply := msg.GetTemplateButtonReplyMessage()
+		if text := reply.GetSelectedDisplayText(); text != "" {
+			return "template_button_reply", text
+		}
+		return "template_button_reply", reply.GetSelectedID()
+	case msg.GetButtonsResponseMessage() != nil:
+		return "buttons_response", msg.GetButtonsResponseMessage().GetSelectedButtonID()
+	case msg.GetListResponseMessage() != nil:
+		return "list_response", msg.GetListResponseMessage().GetSingleSelectReply().GetSelectedRowID()
 	}
 	return "", ""
+}
+
+// templateMessageText returns the body text of a business template message,
+// whichever of its formats carries the content.
+func templateMessageText(tpl *waE2E.TemplateMessage) string {
+	if text := tpl.GetHydratedTemplate().GetHydratedContentText(); text != "" {
+		return text
+	}
+	if text := tpl.GetHydratedFourRowTemplate().GetHydratedContentText(); text != "" {
+		return text
+	}
+	return tpl.GetInteractiveMessageTemplate().GetBody().GetText()
 }
 
 // db field declaration as *sqlx.DB
@@ -297,6 +340,23 @@ func getUserWebhookUrl(token string) string {
 	return webhookurl
 }
 
+// pollVoteEvent builds the PollVote webhook event for a vote received in a
+// Message event. It carries the fields of the "pollVote" entry of the Message
+// event plus who voted and where.
+func pollVoteEvent(info *types.MessageInfo, pollVote map[string]interface{}) map[string]interface{} {
+	return map[string]interface{}{
+		"type":              "PollVote",
+		"pollCreationMsgID": pollVote["pollCreationMsgID"],
+		"chat":              info.Chat.String(),
+		"sender":            info.Sender.String(),
+		"isFromMe":          info.IsFromMe,
+		"timestamp":         info.Timestamp.Unix(),
+		"selectedOptions":   pollVote["selectedOptions"],
+		"selectedHashesB64": pollVote["selectedHashesB64"],
+		"event":             nil,
+	}
+}
+
 func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path string) {
 	webhookurl := getUserWebhookUrl(mycli.token)
 
@@ -361,7 +421,11 @@ func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path 
 	// Get global webhook if configured
 	safeGo("sendToGlobalWebHook", func() { sendToGlobalWebHook(jsonData, mycli.token, mycli.userID) })
 
-	safeGo("sendToGlobalRabbit", func() { sendToGlobalRabbit(jsonData, mycli.token, mycli.userID) })
+	// API sends already publish the legacy Message event in
+	// publishSentMessageEvent. SendMessage adds webhook/stdio delivery only.
+	if eventType != "SendMessage" {
+		safeGo("sendToGlobalRabbit", func() { publishEventToRabbit(jsonData, mycli.token, mycli.userID) })
+	}
 }
 
 func checkIfSubscribedToEvent(subscribedEvents []string, eventType string, userId string) bool {
@@ -383,85 +447,53 @@ func checkIfSubscribedToEvent(subscribedEvents []string, eventType string, userI
 
 // Connects to Whatsapp Websocket on server startup if last state was connected
 func (s *server) connectOnStartup() {
-	rows, err := s.db.Queryx("SELECT id,name,token,jid,webhook,events,proxy_url,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END AS s3_enabled,media_delivery,COALESCE(history, 0) as history,hmac_key FROM users WHERE connected=1")
-	if err != nil {
+	var users []struct {
+		ID    string `db:"id"`
+		Token string `db:"token"`
+	}
+	if err := s.db.Select(&users, "SELECT id,token FROM users WHERE connected=1"); err != nil {
 		log.Error().Err(err).Msg("DB Problem")
 		return
 	}
-	defer rows.Close()
-	for rows.Next() {
-		txtid := ""
-		token := ""
-		jid := ""
-		name := ""
-		webhook := ""
-		events := ""
-		proxy_url := ""
-		s3_enabled := ""
-		media_delivery := ""
-		var history int
-		var hmac_key []byte
-		err = rows.Scan(&txtid, &name, &token, &jid, &webhook, &events, &proxy_url, &s3_enabled, &media_delivery, &history, &hmac_key)
-		if err != nil {
-			log.Error().Err(err).Msg("DB Problem")
-			return
-		} else {
-			hmacKeyEncrypted := ""
-			if len(hmac_key) > 0 {
-				hmacKeyEncrypted = base64.StdEncoding.EncodeToString(hmac_key)
-			}
-
-			log.Info().Str("userid", txtid).Msg("Connect to Whatsapp on startup")
-			v := Values{map[string]string{
-				"Id":               txtid,
-				"Name":             name,
-				"Jid":              jid,
-				"Webhook":          webhook,
-				"Token":            token,
-				"Proxy":            proxy_url,
-				"Events":           events,
-				"S3Enabled":        s3_enabled,
-				"MediaDelivery":    media_delivery,
-				"History":          fmt.Sprintf("%d", history),
-				"HmacKeyEncrypted": hmacKeyEncrypted,
-			}}
-			userinfocache.Set(token, v, cache.NoExpiration)
-			// Gets and set subscription to webhook events
-			eventarray := strings.Split(events, ",")
-
-			var subscribedEvents []string
-			if len(eventarray) == 1 && eventarray[0] == "" {
-				subscribedEvents = []string{}
-			} else {
-				for _, arg := range eventarray {
-					if !Find(supportedEventTypes, arg) {
-						log.Warn().Str("Type", arg).Msg("Event type discarded")
-						continue
-					}
-					if !Find(subscribedEvents, arg) {
-						subscribedEvents = append(subscribedEvents, arg)
-					}
-				}
-
-			}
-			eventstring := strings.Join(subscribedEvents, ",")
-			log.Info().Str("events", eventstring).Str("jid", jid).Msg("Attempt to connect")
-			kill, _, err := s.prepareClientStart(txtid, false)
-			if err != nil {
-				log.Warn().Err(err).Str("user_id", txtid).Msg("Skipping startup reconnect")
-				continue
-			}
-			go s.startClient(txtid, jid, token, kill)
-
-			// Initialize S3 client if configured
-			go func(userID string) {
-				GetS3Manager().EnsureClientFromDB(userID)
-			}(txtid)
+	for _, user := range users {
+		info, found, err := s.cachedUserInfo(context.Background(), user.Token)
+		if err != nil || !found || info.Get("Id") != user.ID {
+			log.Warn().Err(err).Str("user_id", user.ID).Msg("Skipping unavailable startup user")
+			continue
 		}
-	}
-	err = rows.Err()
-	if err != nil {
-		log.Error().Err(err).Msg("DB Problem")
+		txtid, token, jid, events := info.Get("Id"), user.Token, info.Get("Jid"), info.Get("Events")
+		log.Info().Str("userid", txtid).Msg("Connect to Whatsapp on startup")
+		// Gets and set subscription to webhook events
+		eventarray := strings.Split(events, ",")
+
+		var subscribedEvents []string
+		if len(eventarray) == 1 && eventarray[0] == "" {
+			subscribedEvents = []string{}
+		} else {
+			for _, arg := range eventarray {
+				if !Find(supportedEventTypes, arg) {
+					log.Warn().Str("Type", arg).Msg("Event type discarded")
+					continue
+				}
+				if !Find(subscribedEvents, arg) {
+					subscribedEvents = append(subscribedEvents, arg)
+				}
+			}
+
+		}
+		eventstring := strings.Join(subscribedEvents, ",")
+		log.Info().Str("events", eventstring).Str("jid", jid).Msg("Attempt to connect")
+		kill, _, err := s.prepareClientStart(txtid, false)
+		if err != nil {
+			log.Warn().Err(err).Str("user_id", txtid).Msg("Skipping startup reconnect")
+			continue
+		}
+		go s.startClient(txtid, jid, token, kill)
+
+		// Initialize S3 client if configured
+		go func(userID string) {
+			GetS3Manager().EnsureClientFromDB(userID)
+		}(txtid)
 	}
 }
 
@@ -513,10 +545,7 @@ func (s *server) syncUserJID(userID, token, oldJID, newJID string) {
 		return
 	}
 	if token != "" {
-		if myuserinfo, found := userinfocache.Get(token); found {
-			v := updateUserInfo(myuserinfo, "Jid", newJID)
-			userinfocache.Set(token, v, cache.NoExpiration)
-		}
+		updateCachedUserInfo(token, map[string]string{"Jid": newJID})
 	}
 	log.Info().Str("user_id", userID).Str("old_jid", oldJID).Str("resolved_jid", newJID).Msg("Synced user jid from whatsmeow store")
 }
@@ -595,6 +624,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		log.Error().Err(err).Str("user_id", userID).Msg("Cannot resolve session device; refusing to select another device")
 		return
 	}
+	applyContactPrivacy(deviceStore, contactStoreSkipped())
 	s.syncUserJID(userID, token, textjid, canonicalStoreJID(deviceStore))
 
 	clientLog := waLog.Stdout("Client", *waDebug, *colorOutput)
@@ -619,6 +649,8 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		// Explicit disconnects and logouts update connected separately.
 		if err := s.clearSessionQRCode(userID); err != nil {
 			log.Error().Err(err).Msg("failed to clear QR code on session shutdown")
+		} else {
+			updateCachedQRCode(token, "")
 		}
 	}()
 
@@ -716,7 +748,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 				return
 			}
 
-			myuserinfo, found := userinfocache.Get(token)
+			paired := false
 
 			for {
 				evt, ok := receiveSessionQR(ctx, qrChan)
@@ -740,12 +772,8 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					_, err := s.db.Exec(sqlStmt, base64qrcode, userID)
 					if err != nil {
 						log.Error().Err(err).Msg(sqlStmt)
-					} else {
-						if found {
-							v := updateUserInfo(myuserinfo, "Qrcode", base64qrcode)
-							userinfocache.Set(token, v, cache.NoExpiration)
-							log.Info().Msg("update cache userinfo with qr code")
-						}
+					} else if updateCachedQRCode(token, base64qrcode) {
+						log.Info().Msg("update cache userinfo with qr code")
 					}
 
 					//send QR code with webhook
@@ -769,14 +797,12 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					if err != nil {
 						log.Error().Err(err).Msg(sqlStmt)
 					} else {
-						if found {
-							v := updateUserInfo(myuserinfo, "Qrcode", "")
-							userinfocache.Set(token, v, cache.NoExpiration)
-						}
+						updateCachedQRCode(token, "")
 					}
 					log.Warn().Msg("QR timeout killing channel")
 					signalKill(userID)
 				} else if evt.Event == "success" {
+					paired = true
 					log.Info().Msg("QR pairing ok!")
 					// Clear QR code after pairing
 					sqlStmt := `UPDATE users SET qrcode='', connected=1 WHERE id=$1`
@@ -784,10 +810,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					if err != nil {
 						log.Error().Err(err).Msg(sqlStmt)
 					} else {
-						if found {
-							v := updateUserInfo(myuserinfo, "Qrcode", "")
-							userinfocache.Set(token, v, cache.NoExpiration)
-						}
+						updateCachedQRCode(token, "")
 					}
 				} else if evt.Event == "passkey-request" {
 					if evt.PasskeyRequest != nil {
@@ -838,6 +861,17 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					log.Info().Str("event", evt.Event).Msg("Login event")
 				}
 			}
+
+			// The QR channel closed. Whatsmeow closes it on every final event,
+			// but only a QR timeout signals the kill channel above. After a
+			// pairing error (or another final event without a login), this
+			// goroutine would otherwise wait on ctx forever with a dead socket,
+			// and every later /session/connect gets errSessionActive until an
+			// explicit disconnect or a restart.
+			if qrPairingFailed(paired, client) {
+				log.Warn().Str("userid", userID).Msg("QR pairing ended without login, stopping session")
+				return
+			}
 		}
 
 	} else {
@@ -880,6 +914,13 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 	}
 	<-ctx.Done()
 	log.Info().Str("userid", userID).Msg("Received kill signal")
+}
+
+// updateCachedQRCode updates only the Qrcode field on the latest cached
+// userinfo entry for token so QR refreshes, timeouts, and pairing completion do
+// not overwrite concurrent updates (such as Jid from PairSuccess or Webhook/Events).
+func updateCachedQRCode(token, qrCode string) bool {
+	return updateCachedUserInfo(token, map[string]string{"Qrcode": qrCode})
 }
 
 func (mycli *MyClient) sendAutomaticPresence() {
@@ -942,12 +983,12 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			query := mycli.db.Rebind(`UPDATE users SET jid=?, device_jid=? WHERE id=?`)
 			if _, err := mycli.db.Exec(query, connectedJID, mycli.WAClient.Store.ID.String(), mycli.userID); err != nil {
 				log.Warn().Err(err).Str("user_id", mycli.userID).Msg("Failed to persist JID on connect")
-			} else if myuserinfo, found := userinfocache.Get(mycli.token); found {
-				v := updateUserInfo(myuserinfo, "Jid", connectedJID)
-				userinfocache.Set(mycli.token, v, cache.NoExpiration)
+			} else {
+				updateCachedUserInfo(mycli.token, map[string]string{"Jid": connectedJID})
 			}
 		}
 	case *events.PairSuccess:
+		applyContactPrivacy(mycli.WAClient.Store, contactStoreSkipped())
 		log.Info().Str("userid", mycli.userID).Str("ID", evt.ID.String()).Str("BusinessName", evt.BusinessName).Str("Platform", evt.Platform).Msg("QR Pair Success")
 		jidStr := evt.ID.ToNonAD().String()
 		if mycli.WAClient.Store != nil && mycli.WAClient.Store.ID != nil {
@@ -969,8 +1010,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		} else {
 			txtid = myuserinfo.(Values).Get("Id")
 			token := myuserinfo.(Values).Get("Token")
-			v := updateUserInfo(myuserinfo, "Jid", jidStr)
-			userinfocache.Set(token, v, cache.NoExpiration)
+			updateCachedUserInfo(token, map[string]string{"Jid": jidStr})
 			log.Info().Str("jid", jidStr).Str("userid", txtid).Msg("User information set")
 		}
 
@@ -987,7 +1027,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		lastMessageCache.Set(mycli.userID, &evt.Info, cache.DefaultExpiration)
 		myuserinfo, found := userinfocache.Get(mycli.token)
 		if !found {
-			err := mycli.db.Get(&s3Config, "SELECT CASE WHEN s3_enabled = 1 THEN 'true' ELSE 'false' END AS s3_enabled, media_delivery FROM users WHERE id = $1", txtid)
+			err := mycli.db.Get(&s3Config, loadUserS3DeliverySQL, txtid)
 			if err != nil {
 				log.Error().Err(err).Msg("onMessage Failed to get S3 config from DB as it was not on cache")
 				s3Config.Enabled = "false"
@@ -1057,11 +1097,16 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					}
 				}
 
-				postmap["pollVote"] = map[string]interface{}{
+				pollVote := map[string]interface{}{
 					"pollCreationMsgID": pollMsgID,
 					"selectedOptions":   selected,
 					"selectedHashesB64": hashB64,
 				}
+				postmap["pollVote"] = pollVote
+
+				// The same data as its own event, so a session that does not
+				// subscribe to Message still learns the vote.
+				sendEventWithWebHook(mycli, pollVoteEvent(&evt.Info, pollVote), "")
 			}
 		}
 
@@ -1655,6 +1700,28 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "ChatPresence"
 		dowebhook = 1
 		log.Debug().Str("state", fmt.Sprintf("%s", evt.State)).Str("media", fmt.Sprintf("%s", evt.Media)).Str("chat", evt.MessageSource.Chat.String()).Str("sender", evt.MessageSource.Sender.String()).Msg("Chat Presence received")
+	case *events.LabelEdit:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "LabelEdit"
+		dowebhook = 1
+	case *events.LabelAssociationChat:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "LabelAssociationChat"
+		dowebhook = 1
+	case *events.LabelAssociationMessage:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "LabelAssociationMessage"
+		dowebhook = 1
+	case *events.CallReject:
+		postmap["type"] = "CallReject"
+		dowebhook = 1
+		log.Info().Str("event", fmt.Sprintf("%+v", evt)).Msg("Got call reject")
 	case *events.CallOffer:
 		postmap["type"] = "CallOffer"
 		dowebhook = 1
@@ -1693,12 +1760,81 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		log.Info().Str("messageID", evt.MessageID).Msg("Media retry event")
 	case *events.GroupInfo:
 		postmap["type"] = "GroupInfo"
+		if changes := groupParticipantChanges(evt); len(changes) > 0 {
+			postmap["groupParticipants"] = changes
+		}
 		dowebhook = 1
 		log.Info().Str("jid", evt.JID.String()).Msg("Group info updated")
 	case *events.JoinedGroup:
 		postmap["type"] = "JoinedGroup"
 		dowebhook = 1
 		log.Info().Str("jid", evt.JID.String()).Msg("Joined group")
+	case *events.Archive:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Archive"
+		dowebhook = 1
+	case *events.Pin:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Pin"
+		dowebhook = 1
+	case *events.Mute:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Mute"
+		dowebhook = 1
+	case *events.Star:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Star"
+		dowebhook = 1
+	case *events.DeleteChat:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "DeleteChat"
+		dowebhook = 1
+	case *events.ClearChat:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "ClearChat"
+		dowebhook = 1
+	case *events.MarkChatAsRead:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "MarkChatAsRead"
+		dowebhook = 1
+	case *events.DeleteForMe:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "DeleteForMe"
+		dowebhook = 1
+	case *events.Contact:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Contact"
+		dowebhook = 1
+	case *events.PushName:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "PushName"
+		dowebhook = 1
+	case *events.BusinessName:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "BusinessName"
+		dowebhook = 1
 	case *events.Picture:
 		postmap["type"] = "Picture"
 		dowebhook = 1
@@ -1797,7 +1933,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		dowebhook = 1
 		log.Warn().Err(evt.Error).Bool("continuation", evt.Continuation).Msg("Passkey pairing error")
 	default:
-		log.Warn().Str("event", fmt.Sprintf("%+v", evt)).Msg("Unhandled event")
+		// Unhandled events may contain personal data. Keep the diagnostic
+		// limited to the type, including for newly introduced event types.
+		log.Warn().Str("event", fmt.Sprintf("%T", evt)).Msg("Unhandled event")
 	}
 
 	if dowebhook == 1 {
