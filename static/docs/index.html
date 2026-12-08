@@ -749,6 +749,7 @@
                     </svg>
                 </div>
                 <h2 class="mb-0">Chat</h2>
+            <p>Media downloads use <code>POST /chat/downloadimage</code>, <code>/chat/downloaddocument</code>, <code>/chat/downloadvideo</code>, <code>/chat/downloadaudio</code>, or <code>/chat/downloadsticker</code>. Provide <code>DirectPath</code> or <code>Url</code>; an explicit <code>DirectPath</code> takes precedence. URLs with or without query parameters are supported. Encrypted media requires <code>MediaKey</code>, <code>FileEncSHA256</code>, and <code>FileSHA256</code>. For unencrypted Channel/Newsletter media, omit the key and encrypted hash or pass empty strings. The plaintext <code>FileSHA256</code> is optional and is verified when supplied. Set <code>Mimetype</code> to label the returned base64 data URL.</p>
             </div>
             <p>Endpoints to send messages and manage chat interactions.</p>
             <div class="endpoint">

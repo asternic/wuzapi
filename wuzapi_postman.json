@@ -1033,33 +1033,6 @@
           "response": []
         },
         {
-          "name": "Send Template",
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "token",
-                "value": "{{token}}"
-              },
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"Phone\": \"5491155553935\",\n  \"Content\": \"Title\",\n  \"Footer\": \"Footer\",\n  \"Buttons\": [\n    {\"DisplayText\":\"Yes\",\"Type\":\"quickreply\"}\n  ]\n}"
-            },
-            "url": {
-              "raw": "{{baseUrl}}/chat/send/template",
-              "host": ["{{baseUrl}}"],
-              "path": ["chat", "send", "template"]
-            },
-            "description": "Send template"
-          },
-          "response": []
-        },
-        {
           "name": "Mark Read",
           "request": {
             "method": "POST",

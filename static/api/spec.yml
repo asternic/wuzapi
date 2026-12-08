@@ -626,6 +626,7 @@ paths:
         The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
         * Message
+        * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
         * HistorySync
@@ -653,6 +654,7 @@ paths:
         The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
         * Message
+        * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
         * HistorySync
@@ -699,6 +701,7 @@ paths:
         The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
         * Message
+        * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
         * HistorySync
@@ -1851,28 +1854,6 @@ paths:
           application/json:
             schema:
               $ref: '#/definitions/MessageDocument'
-
-      responses:
-        200:
-          description: Response
-          content:
-            application/json:
-              schema:
-                example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
-  /chat/send/template:
-    post:
-      tags:
-        - Chat 
-      summary: Sends a template message 
-      description: Sends a template message, that can contain quick reply buttons, url buttons and call buttons
-      security:
-        - ApiKeyAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/definitions/MessageTemplate'
 
       responses:
         200:
@@ -3739,12 +3720,12 @@ definitions:
         type: boolean
   DownloadMedia:
     type: object
-    required:
-      - Url
-      - MediaKey
-      - Mimetype
-      - FileSHA256
-      - FileLength
+    description: >-
+      Provide DirectPath or Url. DirectPath takes precedence; otherwise the path
+      and query are derived from Url. Encrypted media requires MediaKey,
+      FileEncSHA256 and FileSHA256. For unencrypted Channel/Newsletter media,
+      omit MediaKey and FileEncSHA256 or pass empty strings. FileSHA256 is
+      optional for unencrypted media and is verified when supplied.
     properties:
       Url:
         type: string
@@ -3754,6 +3735,7 @@ definitions:
         type: string
       Mimetype:
         type: string
+        description: MIME type used in the returned data URL.
       FileEncSHA256:
         type: string
       FileSHA256:
