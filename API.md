@@ -1456,7 +1456,7 @@ Unpin success:
 
 ## Download Image
 
-Downloads an Image from a message and retrieves it Base64 media encoded. Required request parameters are: Url, MediaKey, Mimetype, FileSHA256 and FileLength
+Downloads an Image from a message and retrieves it Base64 media encoded. Provide `DirectPath` or `Url` (the path is derived from `Url` when `DirectPath` is omitted). Encrypted media requires `MediaKey`, `FileEncSHA256`, and `FileSHA256`. For unencrypted Channel/Newsletter media, omit `MediaKey` and `FileEncSHA256` or pass empty strings; `FileSHA256` is optional and is verified when supplied. `Mimetype` labels the returned data URL. These rules also apply to `/chat/downloadsticker`.
 
 endpoint: _/chat/downloadimage_
 
@@ -1470,7 +1470,7 @@ curl -s -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data 
 
 ## Download Video
 
-Downloads a Video from a message and retrieves it Base64 media encoded. Required request parameters are: Url, MediaKey, Mimetype, FileSHA256 and FileLength
+Downloads a Video from a message and retrieves it Base64 media encoded. Provide `DirectPath` or `Url` (the path is derived from `Url` when `DirectPath` is omitted). Encrypted media requires `MediaKey`, `FileEncSHA256`, and `FileSHA256`. For unencrypted Channel/Newsletter media, omit `MediaKey` and `FileEncSHA256` or pass empty strings; `FileSHA256` is optional and is verified when supplied. `Mimetype` labels the returned data URL. These rules also apply to `/chat/downloadsticker`.
 
 endpoint: _/chat/downloadvideo_
 
@@ -1484,7 +1484,7 @@ curl -s -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data 
 
 ## Download Audio
 
-Downloads an Audio from a message and retrieves it Base64 media encoded. Required request parameters are: Url, MediaKey, Mimetype, FileSHA256 and FileLength
+Downloads an Audio from a message and retrieves it Base64 media encoded. Provide `DirectPath` or `Url` (the path is derived from `Url` when `DirectPath` is omitted). Encrypted media requires `MediaKey`, `FileEncSHA256`, and `FileSHA256`. For unencrypted Channel/Newsletter media, omit `MediaKey` and `FileEncSHA256` or pass empty strings; `FileSHA256` is optional and is verified when supplied. `Mimetype` labels the returned data URL. These rules also apply to `/chat/downloadsticker`.
 
 endpoint: _/chat/downloadaudio_
 
@@ -1498,7 +1498,7 @@ curl -s -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data 
 
 ## Download Document
 
-Downloads a Document from a message and retrieves it Base64 media encoded. Required request parameters are: Url, MediaKey, Mimetype, FileSHA256 and FileLength
+Downloads a Document from a message and retrieves it Base64 media encoded. Provide `DirectPath` or `Url` (the path is derived from `Url` when `DirectPath` is omitted). Encrypted media requires `MediaKey`, `FileEncSHA256`, and `FileSHA256`. For unencrypted Channel/Newsletter media, omit `MediaKey` and `FileEncSHA256` or pass empty strings; `FileSHA256` is optional and is verified when supplied. `Mimetype` labels the returned data URL. These rules also apply to `/chat/downloadsticker`.
 
 endpoint: _/chat/downloaddocument_
 

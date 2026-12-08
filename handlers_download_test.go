@@ -9,8 +9,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
+	"unsafe"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
@@ -258,4 +262,84 @@ func TestDownloadEndpointsSessionAndPayloadChecks(t *testing.T) {
 			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+// The pinned upstream client has no public setter for its CDN connection cache.
+// Seed only that metadata so the real DownloadMediaWithPath URL construction
+// and HTTP download run locally without a live WhatsApp session.
+func seedDownloadTestMediaConn(t *testing.T, cli *whatsmeow.Client, host string) {
+	t.Helper()
+	field := reflect.ValueOf(cli).Elem().FieldByName("mediaConnCache")
+	if !field.IsValid() || !field.CanAddr() || field.Type() != reflect.TypeOf((*whatsmeow.MediaConn)(nil)) {
+		t.Fatal("whatsmeow media connection cache changed; update the download test fixture")
+	}
+	reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Set(reflect.ValueOf(&whatsmeow.MediaConn{
+		FetchedAt: time.Now(), TTL: 3600, Hosts: []whatsmeow.MediaConnHost{{Hostname: host}},
+	}))
+}
+
+func TestDownloadMediaURLQueryHandling(t *testing.T) {
+	cases := []struct{ name, rawURL, directPath, wantPath, wantQuery string }{
+		{"URL without query", "https://mmg.whatsapp.net/media/file.jpg", "", "/media/file.jpg", ""},
+		{"URL with query", "https://mmg.whatsapp.net/media/file.jpg?ccb=9-4&oh=a%2Bb", "", "/media/file.jpg", "ccb=9-4&oh=a%2Bb"},
+		{"URL with empty query", "https://mmg.whatsapp.net/media/file.jpg?", "", "/media/file.jpg", ""},
+		{"escaped URL path", "https://mmg.whatsapp.net/media/a%3Fb.jpg", "", "/media/a%3Fb.jpg", ""},
+		{"explicit path without query takes precedence", "https://mmg.whatsapp.net/ignored?x=y", "/media/file.jpg", "/media/file.jpg", ""},
+		{"explicit path with query", "", "/media/file.jpg?ccb=9-4", "/media/file.jpg", "ccb=9-4"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := makeTestServer(t)
+			raw := []byte("unencrypted channel media")
+			sum := sha256.Sum256(raw)
+			requests := make(chan string, 8)
+			ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r.URL.RequestURI()
+				if r.URL.EscapedPath() != tc.wantPath || !r.URL.Query().Has("hash") || r.URL.Query().Get("mms-type") != "image" {
+					http.NotFound(w, r)
+					return
+				}
+				if tc.wantQuery != "" && !strings.HasPrefix(r.URL.RawQuery, tc.wantQuery+"&") {
+					http.Error(w, "original query changed", http.StatusBadRequest)
+					return
+				}
+				_, _ = w.Write(raw)
+			}))
+			defer ts.Close()
+			endpoint, err := url.Parse(ts.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cli := whatsmeow.NewClient(&store.Device{}, nil)
+			cli.SetMediaHTTPClient(ts.Client())
+			seedDownloadTestMediaConn(t, cli, endpoint.Host)
+			const userID = "download-query-user"
+			clientManager.SetWhatsmeowClient(userID, cli)
+			t.Cleanup(func() { clientManager.DeleteWhatsmeowClient(userID) })
+			payload, err := json.Marshal(downloadMediaRequest{Url: tc.rawURL, DirectPath: tc.directPath, FileSHA256: sum[:], Mimetype: "image/jpeg"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/chat/downloadimage", bytes.NewReader(payload))
+			req = req.WithContext(context.WithValue(req.Context(), "userinfo", Values{m: map[string]string{"Id": userID}}))
+			rec := httptest.NewRecorder()
+			s.DownloadImage()(rec, req)
+			var requested string
+			select {
+			case requested = <-requests:
+			default:
+				t.Fatal("handler did not invoke the real HTTP downloader")
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s requested=%v", rec.Code, rec.Body.String(), requested)
+			}
+			var response struct{ Data struct{ Data string } }
+			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.Data.Data != "data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(raw) {
+				t.Fatal("downloaded bytes changed")
+			}
+		})
+	}
 }

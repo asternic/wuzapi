@@ -45,21 +45,26 @@ func nilIfEmptyBytes(b []byte) []byte {
 
 func resolveMediaDirectPath(directPath, rawURL string) string {
 	directPath = strings.TrimSpace(directPath)
-	if directPath != "" {
-		return directPath
+	if directPath == "" {
+		rawURL = strings.TrimSpace(rawURL)
+		if rawURL == "" {
+			return ""
+		}
+		parsed, err := url.Parse(rawURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return ""
+		}
+		if parsed.Path == "" || parsed.Path == "/" {
+			return ""
+		}
+		directPath = parsed.RequestURI()
 	}
-	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		return ""
+	// The pinned whatsmeow downloader appends &hash=... to this path.
+	// Start a query when none exists so those parameters cannot alter the path.
+	if !strings.Contains(directPath, "?") {
+		directPath += "?"
 	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return ""
-	}
-	if parsed.Path == "" || parsed.Path == "/" {
-		return ""
-	}
-	return parsed.RequestURI()
+	return directPath
 }
 
 // prepareMediaDownload normalizes download parameters for both standard
