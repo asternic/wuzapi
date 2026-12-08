@@ -78,6 +78,7 @@ you can use to alter behaviour
 * -autopresence : automatic presence after connecting, either available (default) or unavailable
 * -proxypoolfallback : when every proxy pool entry is full, either block (default, refuse to connect) or direct (connect without a proxy)
 * -skipmedia : Skip downloading media from messages
+* -skipcontacts : Do not store contacts and chat settings synced from WhatsApp (see [Contact data minimization](#contact-data-minimization))
 * -wadebug : enable whatsmeow debug, either INFO or DEBUG levels are suported
 
 * -sslcertificate : SSL Certificate File
@@ -122,6 +123,29 @@ WUZAPI_ADMIN_TOKEN=your_admin_token_here
 WUZAPI_GLOBAL_ENCRYPTION_KEY=your_32_byte_encryption_key_here
 WUZAPI_GLOBAL_HMAC_KEY=your_global_hmac_key_here
 ```
+
+#### User token uniqueness upgrade
+
+Migration 18 adds a unique index on `users.token` for SQLite and PostgreSQL.
+It does not rotate tokens, delete accounts, or choose an owner for a shared token.
+If any token is duplicated (including an empty token), startup stops before the
+migration is recorded and reports up to 20 affected user IDs without printing tokens.
+
+Before upgrading, identify affected accounts without displaying their credentials:
+
+```sql
+SELECT id FROM users
+WHERE token IN (SELECT token FROM users GROUP BY token HAVING COUNT(*) > 1)
+ORDER BY id;
+```
+
+Assign distinct, nonblank tokens to the affected accounts using the previous
+version's admin update API before the upgrade, or a parameterized database update
+while the service is stopped. Update the affected integrations to use their new
+tokens, then restart; the migration safely retries. Back up the database before
+maintenance. Existing distinct tokens are preserved byte for byte. Authentication
+rejects empty and whitespace-only credentials, including legacy entries in cache.
+Concurrent user creation and token edits that collide return HTTP `409`.
 
 #### Optional Settings
 
@@ -627,6 +651,51 @@ go build .
 ## Clients
 
 - [wuzapi TypeScript / Node Client](https://github.com/gusnips/wuzapi-node)
+
+## Chat and contact change notifications
+
+For CRM/helpdesk integrations, subscribe to `Archive`, `Pin`, `Mute`, `Star`,
+`DeleteChat`, `ClearChat`, `MarkChatAsRead`, `DeleteForMe`, `Contact`, `PushName`,
+and `BusinessName`, or use `All`. Existing `All` subscribers receive these new
+event types. Delivery uses the existing webhook, RabbitMQ, or stdio path.
+Full-sync snapshot actions are excluded; these events report incremental changes
+and do not automatically rewrite WuzAPI's local message history.
+
+`WUZAPI_IGNORE_GROUP_EVENTS=true` filters group-scoped changes. With
+`WUZAPI_SKIP_CONTACTS=true`, `PushName` and `BusinessName` are normally absent
+because the no-op contact store does not report name changes; live `Contact`
+and chat-setting events can still be delivered. See
+[chat and contact event details](API.md#chat-and-contact-change-events).
+
+## Contact data minimization
+
+By default, whatsmeow stores each linked account's address book (saved contact
+names, push names, business names and redacted phones) and per-chat settings
+(muted, pinned, archived) as WhatsApp syncs them. Set `WUZAPI_SKIP_CONTACTS=true`
+or pass `-skipcontacts` to keep that data out of the database, for example to
+follow data minimization under privacy laws such as LGPD or GDPR. Direct and
+group messaging do not depend on the saved contact list.
+
+Both supplied Docker Compose and Swarm configurations forward
+`WUZAPI_SKIP_CONTACTS` to the application container, defaulting to `false`.
+Set it in the deployment environment (or the Compose `.env` file) before
+recreating the service.
+
+With the option enabled, `GET /user/contacts` returns an empty contact map.
+Names obtained from the saved contact store are unavailable; names supplied in
+live messages can still appear in events. Rows stored before the option was
+enabled are not removed. A `history` of 0 and `-skipmedia` separately disable
+application message-history writes and automatic incoming-media downloads;
+these settings do not redact webhooks, disable external event delivery, or
+remove existing data.
+
+**Status broadcasts:** with this option enabled, sending to `status@broadcast`
+with WhatsApp privacy set to all contacts or a contact-exclusion list cannot
+resolve recipients from the discarded address book. The recipient list can
+contain only the linked account itself, so a successful send does not mean its
+contacts received the status. Keep contact storage enabled if you rely on these
+status audiences. An explicit WhatsApp status-privacy whitelist is resolved
+separately by whatsmeow.
 
 ## Pairing history sync
 
