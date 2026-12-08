@@ -12,7 +12,6 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/jmoiron/sqlx"
-	"github.com/patrickmn/go-cache"
 	"github.com/rs/zerolog/log"
 )
 
@@ -211,10 +210,7 @@ func (s *server) refreshUserProxyCache(userID, proxyURL string) {
 	if err := s.db.Get(&token, "SELECT token FROM users WHERE id = $1", userID); err != nil {
 		return
 	}
-	if cachedUserInfo, found := userinfocache.Get(token); found {
-		updatedUserInfo := updateUserInfo(cachedUserInfo.(Values), "Proxy", proxyURL).(Values)
-		userinfocache.Set(token, updatedUserInfo, cache.NoExpiration)
-	}
+	updateCachedUserInfo(token, map[string]string{"Proxy": proxyURL})
 }
 
 func (s *server) getProxyPoolEntry(id string) (ProxyPoolEntry, error) {

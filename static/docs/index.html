@@ -463,6 +463,7 @@
                 <h2 class="mb-0">Webhook</h2>
             </div>
             <p>Endpoints to configure webhooks that will receive event notifications.</p>
+            <p>Chat/contact changes can be subscribed to as <code>Archive</code>, <code>Pin</code>, <code>Mute</code>, <code>Star</code>, <code>DeleteChat</code>, <code>ClearChat</code>, <code>MarkChatAsRead</code>, <code>DeleteForMe</code>, <code>Contact</code>, <code>PushName</code>, and <code>BusinessName</code>. <code>All</code> includes them. The original event is preserved in the <code>event</code> field; full-sync snapshot actions are skipped. Group-scoped changes respect <code>WUZAPI_IGNORE_GROUP_EVENTS</code>. With <code>WUZAPI_SKIP_CONTACTS</code>, name-change notifications are normally absent, but live contact/settings events can still be delivered. These notifications do not automatically clear local message history.</p>
 
             <div class="endpoint">
                 <h3><span class="method get">GET</span> <span class="path">/webhook</span></h3>
@@ -652,10 +653,29 @@
                         <li><code>OfflineSyncPreview</code> - Offline synchronization preview</li>
                     </ul>
                     
+                    <h4>Chat and Contact State</h4>
+                    <ul>
+                        <li><code>Star</code> - Message starred or unstarred</li>
+                        <li><code>LabelEdit</code> - Label created, edited or deleted</li>
+                        <li><code>LabelAssociationChat</code> - Label added to or removed from a chat</li>
+                        <li><code>LabelAssociationMessage</code> - Label added to or removed from a message</li>
+                        <li><code>MarkChatAsRead</code> - Chat marked as read or unread</li>
+                        <li><code>DeleteForMe</code> - Message deleted for the account only</li>
+                        <li><code>DeleteChat</code> - Chat deleted</li>
+                        <li><code>ClearChat</code> - Chat cleared</li>
+                        <li><code>Archive</code> - Chat archived or unarchived</li>
+                        <li><code>Pin</code> - Chat pinned or unpinned</li>
+                        <li><code>Mute</code> - Chat muted or unmuted</li>
+                        <li><code>Contact</code> - Contact list entry modified from another device</li>
+                        <li><code>PushName</code> - Contact push name changed</li>
+                        <li><code>PollVote</code> - Vote received on a poll (the same data as the <code>pollVote</code> field of the <code>Message</code> event)</li>
+                    </ul>
+                    
                     <h4>Calls</h4>
                     <ul>
                         <li><code>CallOffer</code> - Call offer</li>
                         <li><code>CallAccept</code> - Call accepted</li>
+                        <li><code>CallReject</code> - Call rejected</li>
                         <li><code>CallTerminate</code> - Call terminated</li>
                         <li><code>CallOfferNotice</code> - Call offer notification</li>
                         <li><code>CallRelayLatency</code> - Call relay latency</li>
@@ -749,6 +769,7 @@
                     </svg>
                 </div>
                 <h2 class="mb-0">Chat</h2>
+            <p>Media downloads use <code>POST /chat/downloadimage</code>, <code>/chat/downloaddocument</code>, <code>/chat/downloadvideo</code>, <code>/chat/downloadaudio</code>, or <code>/chat/downloadsticker</code>. Provide <code>DirectPath</code> or <code>Url</code>; an explicit <code>DirectPath</code> takes precedence. URLs with or without query parameters are supported. Encrypted media requires <code>MediaKey</code>, <code>FileEncSHA256</code>, and <code>FileSHA256</code>. For unencrypted Channel/Newsletter media, omit the key and encrypted hash or pass empty strings. The plaintext <code>FileSHA256</code> is optional and is verified when supplied. Set <code>Mimetype</code> to label the returned base64 data URL.</p>
             </div>
             <p>Endpoints to send messages and manage chat interactions.</p>
             <div class="endpoint">
@@ -1420,6 +1441,7 @@
                 </div>
                 <h2 class="mb-0">User</h2>
             </div>
+            <p>With <code>WUZAPI_SKIP_CONTACTS=true</code> or <code>-skipcontacts</code>, <code>GET /user/contacts</code> returns an empty contact map. Existing rows are retained. Status broadcasts to all contacts or a contact-exclusion list cannot resolve recipients from that discarded address book and may reach only the linked account; keep contact storage enabled for those audiences. Live message names and external event delivery are not redacted by this option.</p>
             <p>Endpoints to get information about users and manage presence.</p>
 
             <div class="endpoint">
@@ -1637,6 +1659,7 @@
                 <h2 class="mb-0">Admin</h2>
             </div>
             <p>Administrative endpoints to manage users and instances.</p>
+            <p>User tokens must be nonblank and unique. Creation and nonempty token edits trim surrounding whitespace. Conflicting concurrent creation or token edits return <code>409</code>; rejected edits do not apply other fields. <code>PUT /admin/users/{id}</code> can rotate a token and immediately invalidates the previous cached credential. User authentication rejects empty and whitespace-only tokens, including legacy cached entries. Migration 18 stops startup if existing tokens are duplicated and reports affected user IDs without changing credentials; assign distinct tokens before retrying the upgrade.</p>
 
             <div class="endpoint">
                 <h3><span class="method get">GET</span> <span class="path">/admin/users</span></h3>
