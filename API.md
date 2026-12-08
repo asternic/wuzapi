@@ -295,6 +295,8 @@ The following _webhook_ endpoints are used to get or set the webhook that will b
 * HistorySync
 * ChatPresence
 
+Changes to chats, messages and contacts are delivered as their own event types: `Star`, `LabelEdit`, `LabelAssociationChat`, `LabelAssociationMessage`, `MarkChatAsRead`, `DeleteForMe`, `DeleteChat`, `ClearChat`, `Archive`, `Pin`, `Mute`, `Contact` and `PushName`. A vote on a poll is also delivered as `PollVote`, with the same `pollCreationMsgID`, `selectedOptions` and `selectedHashesB64` as the `pollVote` field of the `Message` event, so a session that does not subscribe to `Message` still receives votes. A rejected call is delivered as `CallReject`. Subscribe to them by name, or with `All`.
+
 
 ### Chat and contact change events
 
@@ -544,6 +546,10 @@ Available message types to subscribe to are:
 * ReadReceipt
 * HistorySync
 * ChatPresence
+
+Label snapshot events marked `FromFullSync` are skipped, and label associations to group chats respect `WUZAPI_IGNORE_GROUP_EVENTS`.
+
+The chat, message and contact state events listed in the [Webhook](#webhook) section (`Star`, `Pin`, `Archive` and the others) can be subscribed to the same way.
 
 If the session has no proxy and the [proxy pool](#user-content-proxy-pool) is in use, a pool proxy is assigned before connecting. If every pool proxy is at capacity, the request fails with `503` (or connects without a proxy when `WUZAPI_PROXY_POOL_FALLBACK=direct`).
 

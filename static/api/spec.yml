@@ -683,6 +683,11 @@ paths:
         * Contact
         * PushName
         * BusinessName
+        * LabelEdit
+        * LabelAssociationChat
+        * LabelAssociationMessage
+        * PollVote
+        * CallReject
         * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
@@ -728,6 +733,11 @@ paths:
         * Contact
         * PushName
         * BusinessName
+        * LabelEdit
+        * LabelAssociationChat
+        * LabelAssociationMessage
+        * PollVote
+        * CallReject
         * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
@@ -792,6 +802,11 @@ paths:
         * Contact
         * PushName
         * BusinessName
+        * LabelEdit
+        * LabelAssociationChat
+        * LabelAssociationMessage
+        * PollVote
+        * CallReject
         * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
