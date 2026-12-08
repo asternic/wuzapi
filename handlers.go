@@ -6400,6 +6400,9 @@ func (s *server) EditUser() http.HandlerFunc {
 
 		// Handle S3 config
 		if user.S3Config != nil {
+			if user.S3Config.MediaDelivery == "" {
+				user.S3Config.MediaDelivery = "base64"
+			}
 			addField("s3_enabled", user.S3Config.Enabled, true)
 			addField("s3_endpoint", user.S3Config.Endpoint, true)
 			addField("s3_region", user.S3Config.Region, true)
@@ -6486,8 +6489,9 @@ func (s *server) EditUser() http.HandlerFunc {
 					}
 				}
 				if user.S3Config != nil {
-					fields["S3Enabled"] = strconv.FormatBool(user.S3Config.Enabled)
-					fields["MediaDelivery"] = user.S3Config.MediaDelivery
+					for key, value := range s3UserInfoFields(user.S3Config) {
+						fields[key] = value
+					}
 				}
 				updateCachedUserInfo(currentToken, fields)
 			}
@@ -7234,6 +7238,21 @@ func (s *server) TestS3Connection() http.HandlerFunc {
 	}
 }
 
+// s3UserInfoFields builds one patch for the atomic cache updater.
+func s3UserInfoFields(cfg *S3Config) map[string]string {
+	mediaDelivery := cfg.MediaDelivery
+	if mediaDelivery == "" {
+		mediaDelivery = "base64"
+	}
+	return map[string]string{
+		"S3Enabled": strconv.FormatBool(cfg.Enabled), "S3Endpoint": cfg.Endpoint,
+		"S3Region": cfg.Region, "S3Bucket": cfg.Bucket, "S3AccessKey": cfg.AccessKey,
+		"S3SecretKey": cfg.SecretKey, "S3PathStyle": strconv.FormatBool(cfg.PathStyle),
+		"S3PublicURL": cfg.PublicURL, "MediaDelivery": mediaDelivery,
+		"S3RetentionDays": strconv.Itoa(cfg.RetentionDays),
+	}
+}
+
 // Delete S3 Configuration
 func (s *server) DeleteS3Config() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -7261,6 +7280,12 @@ func (s *server) DeleteS3Config() http.HandlerFunc {
 
 		// Remove S3 client
 		GetS3Manager().RemoveClient(txtid)
+
+		// Clear S3 fields in userinfocache so live events stop attempting S3 delivery
+		token := r.Context().Value("userinfo").(Values).Get("Token")
+		updateCachedUserInfo(token, s3UserInfoFields(&S3Config{
+			Enabled: false, PathStyle: true, MediaDelivery: "base64", RetentionDays: 30,
+		}))
 
 		response := map[string]interface{}{"Details": "S3 configuration deleted successfully"}
 		responseJson, err := json.Marshal(response)
