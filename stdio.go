@@ -318,6 +318,9 @@ func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
 	case "session.history.set":
 		httpMethod = "POST"
 		httpPath = "/session/history"
+	case "session.appstate.reset":
+		httpMethod = "POST"
+		httpPath = "/session/appstate/reset"
 	case "session.proxy":
 		httpMethod = "POST"
 		httpPath = "/session/proxy"
@@ -639,7 +642,7 @@ func (ss *stdioServer) executeHTTPHandler(req *jsonRpcRequest, httpMethod, httpP
 		// payloads intact: admin user creation uses token as a data field.
 		strictPayload := false
 		switch httpPath {
-		case "/chat/mute", "/chat/unread", "/chat/deletechat", "/labels/edit", "/labels/chat", "/labels/message", "/chat/poll/vote", "/user/business-profile":
+		case "/chat/mute", "/chat/unread", "/chat/deletechat", "/labels/edit", "/labels/chat", "/labels/message", "/chat/poll/vote", "/user/business-profile", "/session/appstate/reset":
 			strictPayload = true
 		}
 		payload := make(map[string]interface{}, len(req.Params))

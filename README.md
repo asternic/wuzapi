@@ -343,6 +343,11 @@ recovery completes.
 Set `WUZAPI_APPSTATE_RECOVERY=false` or pass `-appstaterecovery=false` to disable it
 (enabled by default). The environment variable overrides the flag.
 
+If the phone never repairs a collection, `POST /session/appstate/reset` asks it to
+reset that collection as a last resort. This logs out every linked device of the
+account, which must then be linked again; it is never sent automatically. See
+[API.md](API.md#reset-app-state-collections).
+
 ### RabbitMQ Integration
 WuzAPI supports sending WhatsApp events to a RabbitMQ queue for global event distribution. When enabled, all WhatsApp events will be published to the specified queue regardless of individual user webhook configurations.
 
