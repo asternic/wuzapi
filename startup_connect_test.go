@@ -790,3 +790,35 @@ func TestConnectOnStartupBadUntilKeepsTheGap(t *testing.T) {
 		t.Fatalf("want one ERROR naming the setting and the staged path: %s", logged)
 	}
 }
+
+// A startup reconnect must use the shared loader, including fields added since
+// staging was proposed. Reserve deletion to exercise loading without dialing.
+func TestStartupConnectPreservesSharedCacheFields(t *testing.T) {
+	s := makeTestServer(t)
+	insertStartupUser(t, s, "cache-startup", "cache startup", 1)
+	if _, err := s.db.Exec("UPDATE users SET qrcode=?, hmac_key=? WHERE id=?", "test-qr", []byte("test-encrypted-key"), "cache-startup"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserveSessionDeletion("cache-startup"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		releaseSessionDeletion("cache-startup")
+		deleteCachedUserInfo("token-cache-startup")
+	})
+	u, err := s.loadStartupUser("cache-startup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.connectStartupUser(u); err == nil {
+		t.Fatal("deleting user must not start")
+	}
+	cached, ok := userinfocache.Get(u.Token)
+	if !ok {
+		t.Fatal("startup did not load the shared user cache")
+	}
+	info := cached.(Values)
+	if info.Get("Qrcode") != "test-qr" || info.Get("HasHmac") != "true" {
+		t.Fatalf("shared cache fields lost: QR=%q HasHmac=%q", info.Get("Qrcode"), info.Get("HasHmac"))
+	}
+}

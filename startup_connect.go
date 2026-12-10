@@ -391,25 +391,18 @@ func (s *server) loadStartupUser(userID string) (startupUser, error) {
 	return scanStartupUser(s.db.QueryRowx(s.db.Rebind(startupUsersQuery+" AND id=?"), userID))
 }
 
-// startupUsersQuery selects what connectOnStartup needs of each connected=1 user.
-const startupUsersQuery = "SELECT id,name,token,jid,webhook,events,proxy_url,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END AS s3_enabled,media_delivery,COALESCE(history, 0) as history,hmac_key FROM users WHERE connected=1"
+// startupUsersQuery selects the identity of each connected=1 user. Session
+// settings are loaded through cachedUserInfo, like the HTTP connect route.
+const startupUsersQuery = "SELECT id,name,token FROM users WHERE connected=1"
 
 type startupUser struct {
-	ID            string
-	Name          string
-	Token         string
-	JID           string
-	Webhook       string
-	Events        string
-	ProxyURL      string
-	S3Enabled     string
-	MediaDelivery string
-	History       int
-	HmacKey       []byte
+	ID    string
+	Name  string
+	Token string
 }
 
 func scanStartupUser(row interface{ Scan(dest ...any) error }) (startupUser, error) {
 	var u startupUser
-	err := row.Scan(&u.ID, &u.Name, &u.Token, &u.JID, &u.Webhook, &u.Events, &u.ProxyURL, &u.S3Enabled, &u.MediaDelivery, &u.History, &u.HmacKey)
+	err := row.Scan(&u.ID, &u.Name, &u.Token)
 	return u, err
 }
