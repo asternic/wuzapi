@@ -90,6 +90,7 @@ var (
 	webhookRetryDelaySeconds = flag.Int("retrydelay", 30, "Delay in seconds between webhook retries")
 	webhookErrorQueueName    = flag.String("errorqueue", "webhook_errors", "RabbitMQ queue name for failed webhooks")
 	globalWebhookUseProxy    = flag.Bool("webhookuseproxy", true, "Route webhook deliveries through the per-user proxy when configured")
+	webhookVerifyTLS         = flag.Bool("webhookverifytls", false, "Verify the TLS certificate of webhook receivers")
 
 	container        *sqlstore.Container
 	clientManager    = NewClientManager()
@@ -307,6 +308,9 @@ func main() {
 	if v := os.Getenv("WUZAPI_WEBHOOK_USE_PROXY"); v != "" {
 		*globalWebhookUseProxy = strings.ToLower(v) == "true" || v == "1"
 	}
+	if v := os.Getenv("WUZAPI_WEBHOOK_VERIFY_TLS"); v != "" {
+		*webhookVerifyTLS = strings.ToLower(v) == "true" || v == "1"
+	}
 
 	if contactStoreSkipped() {
 		log.Info().Msg("Contacts and chat settings synced from WhatsApp will not be stored")
@@ -315,6 +319,10 @@ func main() {
 	log.Info().
 		Bool("use_proxy_when_configured", *globalWebhookUseProxy).
 		Msg("Webhook proxy routing policy configured")
+
+	log.Info().
+		Bool("verify_tls", *webhookVerifyTLS).
+		Msg("Webhook TLS verification policy configured")
 
 	log.Info().
 		Bool("enabled", *webhookRetryEnabled).

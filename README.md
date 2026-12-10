@@ -80,6 +80,7 @@ you can use to alter behaviour
 * -skipmedia : Skip downloading media from messages
 * -skipcontacts : Do not store contacts and chat settings synced from WhatsApp (see [Contact data minimization](#contact-data-minimization))
 * -wadebug : enable whatsmeow debug, either INFO or DEBUG levels are suported
+* -webhookverifytls : verify the TLS certificate of webhook receivers (default false, see [Webhook TLS verification](#webhook-tls-verification))
 
 * -sslcertificate : SSL Certificate File
 * -sslprivatekey : SSL Private Key File
@@ -259,6 +260,7 @@ WUZAPI_GLOBAL_WEBHOOK= # Global webhook URL for all instances
 WUZAPI_AUTO_PRESENCE=available # use unavailable to preserve primary-phone push notifications
 WUZAPI_PROXY_POOL_FALLBACK=block # use direct to connect without a proxy when the proxy pool is full
 WUZAPI_HISTORY_TRIM_INTERVAL=1 # trim a chat's history on every Nth saved message
+WUZAPI_WEBHOOK_VERIFY_TLS=false # use true to verify webhook receivers' TLS certificates
 ```
 
 `WUZAPI_AUTO_PRESENCE` controls the presence announced after a session connects or
@@ -318,6 +320,16 @@ When enabled:
 * Events will include the userId and instanceName
 * This works alongside webhook configurations - events will be sent to both RabbitMQ and any configured webhooks
 * The integration is global and affects all instances
+
+### Webhook TLS verification
+
+By default, webhook deliveries do not verify the receiver's TLS certificate, so
+existing deployments that post to receivers with self-signed certificates keep
+working. Without verification, anyone on the network path can impersonate the
+receiver and read or alter every event. Set `WUZAPI_WEBHOOK_VERIFY_TLS=true` (or
+`-webhookverifytls`) to verify certificates against the system's trusted roots;
+`.env.sample` enables it for new installations. A receiver with a self-signed or
+private CA certificate then needs that CA in the container's or host's trust store.
 
 ### Webhook Security with HMAC
 
