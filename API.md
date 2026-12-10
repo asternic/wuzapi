@@ -669,6 +669,8 @@ Response:
 
 ```
 
+Staged startup connect: while a session waits for its turn ([`WUZAPI_STARTUP_CONNECT_GAP`](README.md#staged-startup-connect)), the response also carries `startupPending: true` and `startupConnectAt`, an RFC3339 estimate of when the session connects. Both fields are absent for every other session. The `/admin/users` rows carry them too.
+
 ---
 
 ## Gets QR code  

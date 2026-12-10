@@ -626,6 +626,7 @@ func startHTTPMode(s *server) {
 			<-done
 			once.Do(func() {
 				log.Warn().Msg("Stopping server...")
+				stopStartupConnect()
 				if store, err := getMediaStore(); err == nil {
 					store.cancel()
 				}
