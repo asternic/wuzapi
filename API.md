@@ -685,6 +685,40 @@ Response:
 
 ---
 
+## Send Buttons Message
+
+Sends a native-flow interactive message (InteractiveMessage) with buttons. Button `type` can be `reply` (default), `cta_url` (needs `url`),
+`cta_call` (needs `phone_number`) or `copy` (renders as `cta_copy`, needs `copy_code`). Button titles are truncated to 20 characters.
+Optional fields: `Title`, `Footer`, `Image` (data URL or http(s) URL), `Id`, `ContextInfo`/`QuotedMessage` (reply/mentions) and `BizVariant`.
+
+Endpoint: _/chat/send/buttons_
+
+Method: **POST**
+
+```
+curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Phone":"5491155554444","Body":"Use the code below","Buttons":[{"type":"copy","title":"Copy code","copy_code":"000201010212..."}]}' http://localhost:8080/chat/send/buttons
+```
+
+### BizVariant (optional)
+
+Selects the shape of the message/stanza sent to WhatsApp. When omitted or empty, the current (legacy) shape is used, unchanged.
+Any value other than empty or `"v2"` returns **400**.
+
+| Value | Shape |
+|---|---|
+| `""` (default) | `Header{}` always present, `ContextInfo` always present (even if empty), no `MessageContextInfo`, `<biz><interactive type="native_flow" v="1"><native_flow v="9" name="mixed"/></interactive></biz>` |
+| `"v2"` | `Header` is nil without `Title`/`Image` (with `Title`: `HasMediaAttachment=false`); `ContextInfo` only when there is a quote/mention/forward; `MessageContextInfo.MessageSecret` = 32 random bytes; a single full `<biz>` node as in whatsmeow PR #1235 (`actual_actors="2" host_storage="2" privacy_mode_ts=<unix>`, child `<interactive type="native_flow" v="1"><native_flow v="9" name="mixed"/></interactive>` and sibling `<quality_control decision_id=<20 random bytes hex> source_type="third_party"><decision_source value="df"/></quality_control>`). No viewOnce, no `<bot>` node. |
+
+Example with `BizVariant` v2 (copy Pix button):
+
+```
+curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Phone":"5581999999999","Body":"Segue o Pix copia e cola","Buttons":[{"type":"copy","title":"Copiar Pix","copy_code":"00020101021226..."}],"BizVariant":"v2"}' http://localhost:8080/chat/send/buttons
+```
+
+Both modes log the send result (`SendButtons sent` with `bizVariant`, `id`, `serverID`, `timestamp`, or `SendButtons failed` with the error).
+
+---
+
 ## Send Template Message
 
 Sends a template message or reply. Template messages can contain call to action buttons: up to three quick replies, call button, and link button.

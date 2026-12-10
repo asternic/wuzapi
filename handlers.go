@@ -1836,6 +1836,8 @@ func (s *server) SendButtons() http.HandlerFunc {
 		Id            string            `json:"Id"`
 		ContextInfo   waE2E.ContextInfo `json:"ContextInfo"`
 		QuotedMessage *waE2E.Message    `json:"QuotedMessage,omitempty"`
+		// BizVariant: opcional. "" = formato atual; "v2" = formato do whatsmeow PR #1235.
+		BizVariant string `json:"BizVariant"`
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -1850,6 +1852,12 @@ func (s *server) SendButtons() http.HandlerFunc {
 		var t sendButtonsStruct
 		if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("could not decode Payload"))
+			return
+		}
+
+		bizVariant, err := normalizeBizVariant(t.BizVariant)
+		if err != nil {
+			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
 
@@ -1991,45 +1999,24 @@ func (s *server) SendButtons() http.HandlerFunc {
 			ctxInfo.IsForwarded = t.ContextInfo.IsForwarded
 		}
 
-		// --- Construção da InteractiveMessage ---
-		interactiveMsg := &waE2E.InteractiveMessage{
-			Header:      &waE2E.InteractiveMessage_Header{},
-			Body:        &waE2E.InteractiveMessage_Body{Text: proto.String(body)},
+		// --- Construção da InteractiveMessage + nó BIZ (ver buttons_biz.go) ---
+		finalMsg, extraNodes, err := buildButtonsMessage(buttonsMessageInput{
+			Body:        body,
+			Title:       t.Title,
+			Footer:      t.Footer,
+			Image:       imgMsg,
 			ContextInfo: &ctxInfo,
-			InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
-				NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
-					Buttons:        nativeBtns,
-					MessageVersion: proto.Int32(1),
-				},
-			},
+			Buttons:     nativeBtns,
+		}, bizVariant, time.Now(), nil)
+		if err != nil {
+			s.Respond(w, r, http.StatusInternalServerError, err)
+			return
 		}
 
-		if t.Footer != "" {
-			interactiveMsg.Footer = &waE2E.InteractiveMessage_Footer{Text: proto.String(t.Footer)}
+		logVariant := bizVariant
+		if logVariant == "" {
+			logVariant = "default"
 		}
-
-		// Prioridade para Imagem no Header, senão usa Título (Texto)
-		if imgMsg != nil {
-			interactiveMsg.Header.HasMediaAttachment = proto.Bool(true)
-			interactiveMsg.Header.Media = &waE2E.InteractiveMessage_Header_ImageMessage{ImageMessage: imgMsg}
-		} else if t.Title != "" {
-			interactiveMsg.Header.Title = proto.String(t.Title)
-		}
-
-		finalMsg := &waE2E.Message{InteractiveMessage: interactiveMsg}
-
-		// --- Nó BIZ (Fundamental para renderizar os botões) ---
-		extraNodes := []waBinary.Node{{
-			Tag: "biz",
-			Content: []waBinary.Node{{
-				Tag:   "interactive",
-				Attrs: waBinary.Attrs{"type": "native_flow", "v": "1"},
-				Content: []waBinary.Node{{
-					Tag:   "native_flow",
-					Attrs: waBinary.Attrs{"v": "9", "name": "mixed"},
-				}},
-			}},
-		}}
 
 		// --- Envio Final ---
 		resp, err := client.SendMessage(context.Background(), recipient, finalMsg,
@@ -2040,9 +2027,18 @@ func (s *server) SendButtons() http.HandlerFunc {
 		)
 
 		if err != nil {
+			log.Error().Err(err).Str("bizVariant", logVariant).Str("id", msgid).Str("to", recipient.String()).Msg("SendButtons failed")
 			s.Respond(w, r, http.StatusInternalServerError, fmt.Errorf("error sending message: %v", err))
 			return
 		}
+
+		log.Info().
+			Str("bizVariant", logVariant).
+			Str("id", resp.ID).
+			Int64("serverID", int64(resp.ServerID)).
+			Str("timestamp", fmt.Sprintf("%v", resp.Timestamp)).
+			Str("to", recipient.String()).
+			Msg("SendButtons sent")
 
 		// --- Resposta HTTP ---
 		responseJSON, _ := json.Marshal(map[string]interface{}{
