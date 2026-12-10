@@ -425,7 +425,7 @@
 
             <div class="endpoint">
                 <h3><span class="method get">GET</span> <span class="path">/session/status</span></h3>
-                <p>Gets the current connection and session status.</p>
+                <p>Gets the current connection and session status. While waiting for staged startup connect, the response also includes <code>startupPending: true</code> and <code>startupConnectAt</code>, an RFC3339 estimate. These fields also appear in <code>/admin/users</code> rows while waiting and are absent otherwise. Configure staging with <code>WUZAPI_STARTUP_CONNECT_GAP</code>; disconnecting a waiting session cancels its turn.</p>
                 
                 <h4>Response:</h4>
                 <pre><code class="language-json">{

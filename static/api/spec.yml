@@ -902,7 +902,7 @@ paths:
       tags:
         - Session 
       summary: Gets connection and session status
-      description: Gets status from connection, including websocket connection and logged in status (session)
+      description: "Gets status from connection, including websocket connection and logged in status (session). While waiting for staged startup connect, also includes startupPending (true) and startupConnectAt (an RFC3339 estimate); both fields are absent otherwise."
       security:
         - ApiKeyAuth: []
       responses:
@@ -3671,6 +3671,13 @@ definitions:
       events:
         type: string
         example: "All"
+      startupPending:
+        type: boolean
+        description: Present and true only while waiting for staged startup connect.
+      startupConnectAt:
+        type: string
+        format: date-time
+        description: Estimated startup connection time; absent when not waiting.
       proxy_config:
         type: object
         properties:

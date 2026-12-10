@@ -447,54 +447,72 @@ func checkIfSubscribedToEvent(subscribedEvents []string, eventType string, userI
 
 // Connects to Whatsapp Websocket on server startup if last state was connected
 func (s *server) connectOnStartup() {
-	var users []struct {
-		ID    string `db:"id"`
-		Token string `db:"token"`
+	// Apply staging only to starts inside the configured window.
+	if settings := startupConnectSettingsFromEnv(); settings.Gap > 0 {
+		if settings.windowEnded(time.Now()) {
+			log.Info().Time("until", settings.Until).Msg("Staged startup connect window ended; connecting every session at once")
+		} else {
+			s.stagedStartupConnect(settings)
+			return
+		}
 	}
-	if err := s.db.Select(&users, "SELECT id,token FROM users WHERE connected=1"); err != nil {
+	// Materialize the rows before starting sessions: cache loading and reservation
+	// both query the database and must work with a single available connection.
+	var users []startupUser
+	if err := s.db.Select(&users, "SELECT id,name,token FROM users WHERE connected=1"); err != nil {
 		log.Error().Err(err).Msg("DB Problem")
 		return
 	}
 	for _, user := range users {
-		info, found, err := s.cachedUserInfo(context.Background(), user.Token)
-		if err != nil || !found || info.Get("Id") != user.ID {
-			log.Warn().Err(err).Str("user_id", user.ID).Msg("Skipping unavailable startup user")
-			continue
-		}
-		txtid, token, jid, events := info.Get("Id"), user.Token, info.Get("Jid"), info.Get("Events")
-		log.Info().Str("userid", txtid).Msg("Connect to Whatsapp on startup")
-		// Gets and set subscription to webhook events
-		eventarray := strings.Split(events, ",")
-
-		var subscribedEvents []string
-		if len(eventarray) == 1 && eventarray[0] == "" {
-			subscribedEvents = []string{}
-		} else {
-			for _, arg := range eventarray {
-				if !Find(supportedEventTypes, arg) {
-					log.Warn().Str("Type", arg).Msg("Event type discarded")
-					continue
-				}
-				if !Find(subscribedEvents, arg) {
-					subscribedEvents = append(subscribedEvents, arg)
-				}
-			}
-
-		}
-		eventstring := strings.Join(subscribedEvents, ",")
-		log.Info().Str("events", eventstring).Str("jid", jid).Msg("Attempt to connect")
-		kill, _, err := s.prepareClientStart(txtid, false)
-		if err != nil {
-			log.Warn().Err(err).Str("user_id", txtid).Msg("Skipping startup reconnect")
-			continue
-		}
-		go s.startClient(txtid, jid, token, kill)
-
-		// Initialize S3 client if configured
-		go func(userID string) {
-			GetS3Manager().EnsureClientFromDB(userID)
-		}(txtid)
+		_ = s.connectStartupUser(user)
 	}
+}
+
+// connectStartupUser starts the session of one connected=1 user. It returns the error of
+// prepareClientStart (errSessionActive when the user already has a session) after logging it.
+func (s *server) connectStartupUser(u startupUser) error {
+	info, found, err := s.cachedUserInfo(context.Background(), u.Token)
+	if err != nil || !found || info.Get("Id") != u.ID {
+		log.Warn().Err(err).Str("user_id", u.ID).Msg("Skipping unavailable startup user")
+		if err != nil {
+			return err
+		}
+		return errors.New("startup user is unavailable")
+	}
+	txtid, token, jid, events := info.Get("Id"), u.Token, info.Get("Jid"), info.Get("Events")
+	log.Info().Str("userid", txtid).Msg("Connect to Whatsapp on startup")
+	// Gets and set subscription to webhook events
+	eventarray := strings.Split(events, ",")
+
+	var subscribedEvents []string
+	if len(eventarray) == 1 && eventarray[0] == "" {
+		subscribedEvents = []string{}
+	} else {
+		for _, arg := range eventarray {
+			if !Find(supportedEventTypes, arg) {
+				log.Warn().Str("Type", arg).Msg("Event type discarded")
+				continue
+			}
+			if !Find(subscribedEvents, arg) {
+				subscribedEvents = append(subscribedEvents, arg)
+			}
+		}
+
+	}
+	eventstring := strings.Join(subscribedEvents, ",")
+	log.Info().Str("events", eventstring).Str("jid", jid).Msg("Attempt to connect")
+	kill, _, err := s.prepareClientStart(txtid, false)
+	if err != nil {
+		log.Warn().Err(err).Str("user_id", txtid).Msg("Skipping startup reconnect")
+		return err
+	}
+	go s.startClient(txtid, jid, token, kill)
+
+	// Initialize S3 client if configured
+	go func(userID string) {
+		GetS3Manager().EnsureClientFromDB(userID)
+	}(txtid)
+	return nil
 }
 
 func parseJID(arg string) (types.JID, bool) {
@@ -608,6 +626,16 @@ func getPlatformTypeEnum(platformType string) *waCompanionReg.DeviceProps_Platfo
 	}
 }
 
+// webhookTLSConfig returns the TLS settings for webhook deliveries. Without
+// verification (the default, kept for backward compatibility) anyone on the
+// network path can impersonate the receiver and read or alter every event.
+func webhookTLSConfig(verify bool) *tls.Config {
+	if verify {
+		return &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	return &tls.Config{InsecureSkipVerify: true}
+}
+
 func (s *server) startClient(userID string, textjid string, token string, kill chan bool) {
 	// Release the reservation on every exit, including failed connection setup.
 	defer deleteKillChannel(userID, kill)
@@ -680,7 +708,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		webhookClient.SetDebug(true)
 	}
 	webhookClient.SetTimeout(30 * time.Second)
-	webhookClient.SetTLSClientConfig(&tls.Config{InsecureSkipVerify: true})
+	webhookClient.SetTLSClientConfig(webhookTLSConfig(*webhookVerifyTLS))
 	webhookClient.OnError(func(req *resty.Request, err error) {
 		if v, ok := err.(*resty.ResponseError); ok {
 			// v.Response contains the last response from the server
