@@ -315,11 +315,16 @@ func (s *server) Disconnect() http.HandlerFunc {
 		jid := r.Context().Value("userinfo").(Values).Get("Jid")
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 
+		clearEvents := r.URL.Query().Get("clear") == "true"
+		waiting, err := s.cancelStartupPending(txtid, clearEvents)
+		if err != nil {
+			log.Warn().Err(err).Str("txtid", txtid).Msg("Could not cancel pending startup")
+			s.Respond(w, r, http.StatusInternalServerError, errors.New("could not update users table"))
+			return
+		}
+		// Read the reservation after synchronizing with an in-progress startup.
 		_, running := getKillChannel(txtid)
 		client := clientManager.GetWhatsmeowClient(txtid)
-		// A user that the staged startup loop still holds has no session yet: taking it from the
-		// loop cancels its turn, and the branch below clears connected like any disconnect.
-		waiting := startupPending.take(txtid)
 		if client == nil && !running && !waiting {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
@@ -330,14 +335,13 @@ func (s *server) Disconnect() http.HandlerFunc {
 			log.Info().Str("jid", jid).Msg("Disconnection successfull")
 			// Preserve event subscriptions by default; pass ?clear=true to also
 			// reset them on disconnect (issue #305).
-			clearEvents := r.URL.Query().Get("clear") == "true"
-			if err := s.setDisconnectedState(txtid, clearEvents); err != nil {
+			// Pending cancellation already persisted the disconnected state.
+			var stateErr error
+			if !waiting {
+				stateErr = s.setDisconnectedState(txtid, clearEvents)
+			}
+			if stateErr != nil {
 				log.Warn().Str("txtid", txtid).Msg("Could not update users table on disconnect")
-				if waiting && !running && client == nil {
-					// Nothing was stopped: the user left the staged loop but connected=1 stays.
-					s.Respond(w, r, http.StatusInternalServerError, errors.New("could not update users table"))
-					return
-				}
 			} else {
 				log.Info().Str("txtid", txtid).Bool("clearedEvents", clearEvents).Msg("Update DB on disconnection")
 				if clearEvents {

@@ -39,11 +39,6 @@ import (
 // tell a waiting session from a stopped one. The flag ends when the loop takes the user for its turn,
 // when /session/disconnect drops it, or when the loop ends. A disconnect during the wait keeps the
 // user from connecting at its turn.
-//
-// Known race, a few milliseconds wide: the loop takes the user from the pending set, then
-// prepareClientStart registers its kill channel. A /session/disconnect in between finds the user
-// neither pending nor running, answers 500 "no session", and the session connects. The caller
-// retries the disconnect. No retry logic here.
 const (
 	startupConnectGapEnv   = "WUZAPI_STARTUP_CONNECT_GAP"
 	startupConnectFirstEnv = "WUZAPI_STARTUP_CONNECT_FIRST"
@@ -182,8 +177,11 @@ func startupPlan(users []startupName, nextAt time.Time, gap time.Duration) map[s
 
 // startupPendingSet holds the users the staged loop has not started yet, with their estimated start.
 type startupPendingSet struct {
-	mu sync.Mutex
-	at map[string]time.Time
+	// Serialize pending cancellation with the entire attempt, including the
+	// reservation of its kill channel. Do not hold mu across database work.
+	transition sync.Mutex
+	mu         sync.Mutex
+	at         map[string]time.Time
 }
 
 var startupPending = &startupPendingSet{at: map[string]time.Time{}}
@@ -205,14 +203,43 @@ func (p *startupPendingSet) retime(plan map[string]time.Time) {
 	}
 }
 
-// take removes a user and reports whether it was pending. The loop takes the user for its turn
-// and /session/disconnect takes it to cancel the turn: only one of them gets true.
+// take removes a pending user. Production callers hold transition while
+// starting or cancelling; mu also protects status reads and schedule updates.
 func (p *startupPendingSet) take(userID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	_, ok := p.at[userID]
 	delete(p.at, userID)
 	return ok
+}
+
+// startAttempt closes the gap between removing a pending entry and reserving
+// its session. Disconnect waits until the reservation can be observed.
+func (p *startupPendingSet) startAttempt(ctx context.Context, user startupName, attempt func(startupName) startupOutcome) startupOutcome {
+	p.transition.Lock()
+	defer p.transition.Unlock()
+	if ctx.Err() != nil || !p.take(user.ID) {
+		return startupDisconnected
+	}
+	return attempt(user)
+}
+
+// cancelStartupPending persists cancellation before removing the queued turn.
+// A failed write leaves the turn intact, so the request can be retried.
+func (s *server) cancelStartupPending(userID string, clearEvents bool) (bool, error) {
+	startupPending.transition.Lock()
+	defer startupPending.transition.Unlock()
+	startupPending.mu.Lock()
+	_, waiting := startupPending.at[userID]
+	startupPending.mu.Unlock()
+	if !waiting {
+		return false, nil
+	}
+	if err := s.setDisconnectedState(userID, clearEvents); err != nil {
+		return true, err
+	}
+	startupPending.take(userID)
+	return true, nil
 }
 
 func (p *startupPendingSet) clear() {
@@ -273,13 +300,10 @@ func stagedConnect(
 			log.Warn().Int("remaining", len(users)-i).Msg("Staged startup connect stopped")
 			return
 		}
-		outcome := startupDisconnected
-		if pending.take(user.ID) {
-			if ctx.Err() != nil { // the stop came after the wait returned: start nothing
-				log.Warn().Int("remaining", len(users)-i).Msg("Staged startup connect stopped")
-				return
-			}
-			outcome = attempt(user)
+		outcome := pending.startAttempt(ctx, user, attempt)
+		if ctx.Err() != nil {
+			log.Warn().Int("remaining", len(users)-i).Msg("Staged startup connect stopped")
+			return
 		}
 		if outcome == startupStarted {
 			lastStart = now()

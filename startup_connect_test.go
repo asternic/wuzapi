@@ -691,6 +691,22 @@ func TestDisconnectOfAWaitingUserAnswers500WhenTheDatabaseWriteFails(t *testing.
 	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "could not update users table") {
 		t.Fatalf("got %d %s, want 500 could not update users table", rec.Code, rec.Body.String())
 	}
+	if _, ok := startupConnectAt("wait"); !ok {
+		t.Fatal("failed cancellation removed the pending turn")
+	}
+	if _, err := s.db.Exec("ALTER TABLE users_gone RENAME TO users"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := startupRequest(t, s, s.Disconnect(), "wait"); rec.Code != http.StatusOK {
+		t.Fatalf("retry disconnect: %d %s", rec.Code, rec.Body.String())
+	}
+	var connected int
+	if err := s.db.QueryRow("SELECT connected FROM users WHERE id=$1", "wait").Scan(&connected); err != nil || connected != 0 {
+		t.Fatalf("connected = %d, err %v; want 0", connected, err)
+	}
+	if _, ok := startupConnectAt("wait"); ok {
+		t.Fatal("successful retry left the user pending")
+	}
 }
 
 func TestParseStartupConnectUntil(t *testing.T) {
@@ -820,5 +836,81 @@ func TestStartupConnectPreservesSharedCacheFields(t *testing.T) {
 	info := cached.(Values)
 	if info.Get("Qrcode") != "test-qr" || info.Get("HasHmac") != "true" {
 		t.Fatalf("shared cache fields lost: QR=%q HasHmac=%q", info.Get("Qrcode"), info.Get("HasHmac"))
+	}
+}
+
+func TestDisconnectWaitsForStartupReservation(t *testing.T) {
+	s := makeTestServer(t)
+	insertStartupUser(t, s, "starting", "starting", 1)
+	t.Cleanup(startupPending.clear)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	resume := func() { releaseOnce.Do(func() { close(release) }) }
+	defer resume()
+	finished := make(chan struct{})
+	var kill chan bool
+	var startErr error
+	go func() {
+		defer close(finished)
+		stagedConnect(context.Background(), []startupName{{ID: "starting"}}, time.Minute,
+			startupPending, time.Now, sleepContext, func(startupName) startupOutcome {
+				// The pending entry has gone, but no kill channel exists yet.
+				close(entered)
+				<-release
+				kill, _, startErr = s.prepareClientStart("starting", false)
+				if startErr != nil {
+					return startupFailed
+				}
+				return startupStarted
+			})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup never entered its attempt")
+	}
+	result := make(chan *httptest.ResponseRecorder, 1)
+	disconnecting := make(chan struct{})
+	go func() {
+		close(disconnecting)
+		result <- startupRequest(t, s, s.Disconnect(), "starting")
+	}()
+	<-disconnecting
+	var earlyResponse *httptest.ResponseRecorder
+	select {
+	case rec := <-result:
+		earlyResponse = rec
+		t.Errorf("disconnect returned before reservation: %d %s", rec.Code, rec.Body.String())
+	case <-time.After(50 * time.Millisecond):
+	}
+	resume()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup did not finish")
+	}
+	if startErr != nil {
+		t.Fatal(startErr)
+	}
+	t.Cleanup(func() { deleteKillChannel("starting", kill) })
+	if earlyResponse == nil {
+		select {
+		case rec := <-result:
+			if rec.Code != http.StatusOK {
+				t.Fatalf("disconnect: %d %s", rec.Code, rec.Body.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("disconnect did not finish")
+		}
+	}
+	select {
+	case <-kill:
+	default:
+		t.Fatal("disconnect did not signal the newly reserved session")
+	}
+	var connected int
+	if err := s.db.QueryRow("SELECT connected FROM users WHERE id=$1", "starting").Scan(&connected); err != nil || connected != 0 {
+		t.Fatalf("connected = %d, err %v; want 0", connected, err)
 	}
 }
