@@ -608,6 +608,16 @@ func getPlatformTypeEnum(platformType string) *waCompanionReg.DeviceProps_Platfo
 	}
 }
 
+// webhookTLSConfig returns the TLS settings for webhook deliveries. Without
+// verification (the default, kept for backward compatibility) anyone on the
+// network path can impersonate the receiver and read or alter every event.
+func webhookTLSConfig(verify bool) *tls.Config {
+	if verify {
+		return &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	return &tls.Config{InsecureSkipVerify: true}
+}
+
 func (s *server) startClient(userID string, textjid string, token string, kill chan bool) {
 	// Release the reservation on every exit, including failed connection setup.
 	defer deleteKillChannel(userID, kill)
@@ -680,7 +690,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		webhookClient.SetDebug(true)
 	}
 	webhookClient.SetTimeout(30 * time.Second)
-	webhookClient.SetTLSClientConfig(&tls.Config{InsecureSkipVerify: true})
+	webhookClient.SetTLSClientConfig(webhookTLSConfig(*webhookVerifyTLS))
 	webhookClient.OnError(func(req *resty.Request, err error) {
 		if v, ok := err.(*resty.ResponseError); ok {
 			// v.Response contains the last response from the server
