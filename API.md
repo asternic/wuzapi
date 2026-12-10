@@ -671,6 +671,54 @@ Response:
 
 ---
 
+## Reset app state collections
+
+Last resort for app state collections whose server snapshot never verifies (for
+example `mismatching LTHash` or `mismatching content MAC`) and that the primary
+device does not repair when asked for a fresh copy (see "App state recovery" in
+the README), so every write to them (`/chat/archive`, `/chat/unread`,
+`/chat/mute`, pins, labels) keeps failing with `409 conflict`. It sends
+whatsmeow's fatal app state exception notification to the primary device, which
+resets the given collections.
+
+**This logs out every linked device of the account, including this session.
+Each one must be linked again afterwards.** It is never sent automatically.
+
+Endpoint: _/session/appstate/reset_ (stdio `session.appstate.reset`)
+
+Method: **POST**
+
+* `Collections` (required): one or more of `critical_block`,
+  `critical_unblock_low`, `regular_high`, `regular`, `regular_low`. Duplicates
+  are ignored; an unknown name returns `400` with the valid names.
+* `Confirm` (required): must be `true`, otherwise `400`.
+
+The session must be connected and logged in (`500` otherwise). Unknown fields
+and trailing JSON are rejected.
+
+```
+curl -s -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Collections":["regular_low"],"Confirm":true}' http://localhost:8080/session/appstate/reset
+```
+
+Response:
+
+```json
+{
+  "code": 200,
+  "data": {
+    "Details": "App state reset requested; the primary device will log out all linked devices",
+    "Id": "3EB0C767D0D1A6F4FD29",
+    "Collections": ["regular_low"]
+  },
+  "success": true
+}
+```
+
+There is no other response: the primary device answers by logging out the
+linked devices.
+
+---
+
 ## Gets QR code  
 
 Retrieves QR code, session must be connected to Whatsapp servers and logged in must be false in order for the QR code to be generated. The generated code

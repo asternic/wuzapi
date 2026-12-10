@@ -451,6 +451,48 @@
   "success": true
 }</code></pre>
             </div>
+
+            <div class="endpoint">
+                <h3><span class="method post">POST</span> <span class="path">/session/appstate/reset</span></h3>
+                <p>Last resort for app state collections whose server snapshot never verifies (for example <code>mismatching LTHash</code>) and that the primary device does not repair when asked for a fresh copy, so every write to them (archive, pin, mute, unread, labels) fails with 409 conflict. Asks the primary device to reset the given collections. <strong>This logs out every linked device of the account, including this session; each one must be linked again.</strong> It is never sent automatically.</p>
+                <p>Authenticate with your user <code>token</code> header. Stdio: <code>session.appstate.reset</code>. Requires a connected, logged-in session. Unknown fields and trailing JSON are rejected.</p>
+                <table class="api-table">
+                <thead>
+                <tr>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Notes</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr>
+                <td>Collections (required)</td>
+                <td>array of strings</td>
+                <td>One or more of <code>critical_block</code>, <code>critical_unblock_low</code>, <code>regular_high</code>, <code>regular</code>, <code>regular_low</code>. Duplicates are ignored.</td>
+                </tr>
+                <tr>
+                <td>Confirm (required)</td>
+                <td>boolean</td>
+                <td>Must be <code>true</code>.</td>
+                </tr>
+                </tbody>
+                </table>
+                <pre><code class="language-json">{
+  "Collections": ["regular_low"],
+  "Confirm": true
+}</code></pre>
+                <h4>Response:</h4>
+                <pre><code class="language-json">{
+  "code": 200,
+  "data": {
+    "Details": "App state reset requested; the primary device will log out all linked devices",
+    "Id": "3EB0C767D0D1A6F4FD29",
+    "Collections": ["regular_low"]
+  },
+  "success": true
+}</code></pre>
+                <p>There is no other response: the primary device answers by logging out the linked devices. Invalid payloads return 400, invalid authentication 401, and no session, not logged in, not connected or a send failure 500.</p>
+            </div>
         </section>
 
         <section id="webhook">

@@ -1281,6 +1281,65 @@ paths:
           description: Bad request or session not connected
         '500':
           description: Internal server error
+  /session/appstate/reset:
+    post:
+      tags:
+        - Session
+      summary: Reset app state collections (logs out all linked devices)
+      description: 'Last resort for app state collections whose server snapshot never
+        verifies (for example mismatching LTHash) and that the primary device does not
+        repair when asked for a fresh copy, so every write to them (archive, pin, mute,
+        unread, labels) fails with 409 conflict. Sends a fatal app state exception
+        notification to the primary device, which resets those collections and logs
+        out every linked device of the account, including this session; each one must
+        be linked again. Never sent automatically. Requires a connected, logged-in
+        session. Stdio method: session.appstate.reset. Unknown fields and trailing
+        JSON are rejected.'
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                Collections:
+                  type: array
+                  minItems: 1
+                  description: Collections to reset. Duplicates are ignored.
+                  items:
+                    type: string
+                    enum:
+                      - critical_block
+                      - critical_unblock_low
+                      - regular_high
+                      - regular
+                      - regular_low
+                Confirm:
+                  type: boolean
+                  description: Must be true, acknowledging that every linked device will be logged out.
+              required:
+                - Collections
+                - Confirm
+              additionalProperties: false
+            example:
+              Collections:
+                - regular_low
+              Confirm: true
+      responses:
+        '200':
+          description: Reset requested. The primary device answers by logging out the linked devices; there is no other response.
+          content:
+            application/json:
+              schema:
+                example: { "code": 200, "data": { "Details": "App state reset requested; the primary device will log out all linked devices", "Id": "3EB0C767D0D1A6F4FD29", "Collections": ["regular_low"] }, "success": true }
+        '400':
+          description: Invalid payload, missing or unknown collection, or Confirm not true.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session, not logged in, not connected, or sending failed.
   /session/hmac/config:
     post:
       tags:
