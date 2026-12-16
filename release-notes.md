@@ -1,3 +1,51 @@
+## WuzAPI 1.1.2
+
+WuzAPI 1.1.2 improves app state recovery, adds channel and community APIs, and expands message sending and webhook coverage.
+
+### Before upgrading
+
+- **Back up your database and check for duplicate user tokens.** Migration 18 adds a unique index on `users.token` in SQLite and PostgreSQL. Duplicate values, including repeated empty strings, stop startup. Assign distinct, non-empty tokens to the affected accounts and update their clients before retrying. WuzAPI leaves existing credentials unchanged. New duplicate tokens return HTTP 409. (#445)
+- Run this query to find affected user IDs without printing credentials.
+
+```sql
+SELECT id FROM users
+WHERE token IS NULL OR TRIM(token) = ''
+   OR token IN (SELECT token FROM users GROUP BY token HAVING COUNT(*) > 1)
+ORDER BY id;
+```
+
+- **Review webhook consumers subscribed to `All`.** They now receive API sends and more state changes. Check `type` and `source` before auto-replying. A poll vote can arrive both inside `Message` and as `PollVote`. Process it once. (#429, #446)
+- **Update message filters.** In new incoming events, `event.Info.StanzaTag` replaces `event.Info.IsNewsletterStatus`. To identify channel statuses, check for `status` and a sender on `@newsletter`. Contact statuses also use `status`. Handle `event.Action: null` on `Contact` removal. Older history entries may still carry the previous fields. (#458)
+
+### WhatsApp sessions and synchronization
+
+- Updated whatsmeow to `64f1e9c15737`. A valid, consecutive patch can now apply despite a local LTHash mismatch, reducing recurring 409 errors on archive, unread, mute and pin operations. Full snapshots still require verification. Sync respects server backoff, reconnects handle unanswered handshakes, and encrypted contact statuses can reach events and history. Missing LIDs now produce an error beginning with `recipient is not on WhatsApp`. (#458)
+- Added `POST /session/appstate/reset` and `session.appstate.reset` for persistent failures after ordinary recovery. **This last resort logs out every linked device, including the current session.** Each must be paired again. It requires explicit collections and `Confirm: true` and never runs automatically. (#455)
+- Stagger startup reconnects with `WUZAPI_STARTUP_CONNECT_GAP`, prioritize users with `WUZAPI_STARTUP_CONNECT_FIRST` and optionally set an RFC3339 cutoff with `WUZAPI_STARTUP_CONNECT_UNTIL`. The default still starts sessions together. (#456)
+- Fixed QR and passkey cleanup, pairing errors and unavailable-message requests to the primary device. (#416, #433, #438, #442)
+
+### Messaging, media and events
+
+- Added channel management, channel and group metrics, community endpoints and a `groupParticipants` summary in `GroupInfo`. (#427, #428)
+- Added `POST /chat/send/raw` with validation, history and RabbitMQ support, voice call buttons, validated native flow buttons and explicit button envelopes. `LinkPreviewURL` lets an HTTPS page supply the preview while the first link in the message remains the destination. (#410, #411, #412, #421, #457)
+- Bare Brazilian mobile numbers can resolve with or without the ninth digit. Explicit JIDs are preserved. (#426)
+- FFmpeg converts incompatible voice notes to Ogg/Opus and videos to MP4 H.264/AAC. Docker includes FFmpeg. For native deployments, install FFmpeg to enable conversion. Set `"convert": false` per request to keep the original bytes. Channel downloads now support unencrypted media and URL fallback. (#425, #444)
+- Subscribe to `SendMessage` or `All` for API sends with `source: "api"` on webhooks and stdio. RabbitMQ retains its existing `Message` delivery. Added label, chat, contact, star, poll vote and call rejection events. (#429, #430, #431, #446)
+- Fixed history retention on SQLite, preservation of non-text messages and delivery of queued webhooks during session shutdown. (#417, #418, #432)
+
+### Security and operations
+
+- Enable certificate verification with `WUZAPI_WEBHOOK_VERIFY_TLS=true`. The sample configuration enables it. The runtime default remains false. Install private CAs in the system trust store before enabling verification. (#453)
+- Set `WUZAPI_SKIP_CONTACTS=true` to skip storing synced contact names and chat settings. Existing rows remain. Status broadcasts to all contacts or exclusion lists may reach only the linked account in this mode. (#450)
+- Redacted tokens from access logs, limited logging of unhandled events, tightened outbound IP checks and fixed stdio path and query encoding. (#423, #435, #440, #443)
+- Fixed webhook HMAC loading, concurrent cache updates, stale credentials and S3 object paths, public URLs and PostgreSQL fallback queries. (#419, #436, #439, #441, #445, #451)
+
+### Contributors
+
+Thanks to @FelipeSC17, @Rustam751, @SilvioLucasDev, @ThiagoBauken, @albertparis, @asternic, @bernardoruz, @gusnips, @marceloangelim, @mateusememe and @pedro-pscunha.
+
+[API reference](https://github.com/asternic/wuzapi/blob/v1.1.2/API.md) · [Full changelog](https://github.com/asternic/wuzapi/compare/v1.1.1...v1.1.2)
+
 ## WuzAPI 1.1.1
 
 ### Added
