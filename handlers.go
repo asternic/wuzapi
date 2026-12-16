@@ -315,20 +315,32 @@ func (s *server) Disconnect() http.HandlerFunc {
 		jid := r.Context().Value("userinfo").(Values).Get("Jid")
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 
+		clearEvents := r.URL.Query().Get("clear") == "true"
+		waiting, err := s.cancelStartupPending(txtid, clearEvents)
+		if err != nil {
+			log.Warn().Err(err).Str("txtid", txtid).Msg("Could not cancel pending startup")
+			s.Respond(w, r, http.StatusInternalServerError, errors.New("could not update users table"))
+			return
+		}
+		// Read the reservation after synchronizing with an in-progress startup.
 		_, running := getKillChannel(txtid)
 		client := clientManager.GetWhatsmeowClient(txtid)
-		if client == nil && !running {
+		if client == nil && !running && !waiting {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
-		if running || (client != nil && client.IsConnected()) {
+		if running || waiting || (client != nil && client.IsConnected()) {
 			clientManager.stopSocketRecovery(txtid, false)
 			//if clientManager.GetWhatsmeowClient(txtid).IsLoggedIn() == true {
 			log.Info().Str("jid", jid).Msg("Disconnection successfull")
 			// Preserve event subscriptions by default; pass ?clear=true to also
 			// reset them on disconnect (issue #305).
-			clearEvents := r.URL.Query().Get("clear") == "true"
-			if err := s.setDisconnectedState(txtid, clearEvents); err != nil {
+			// Pending cancellation already persisted the disconnected state.
+			var stateErr error
+			if !waiting {
+				stateErr = s.setDisconnectedState(txtid, clearEvents)
+			}
+			if stateErr != nil {
 				log.Warn().Str("txtid", txtid).Msg("Could not update users table on disconnect")
 			} else {
 				log.Info().Str("txtid", txtid).Bool("clearedEvents", clearEvents).Msg("Update DB on disconnection")
@@ -1013,6 +1025,7 @@ func (s *server) GetStatus() http.HandlerFunc {
 			"s3_config":            s3Config,
 			"hmac_configured":      hmacConfigured,
 		}
+		addStartupPending(response, txtid)
 		responseJson, err := json.Marshal(response)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, err)
@@ -2808,14 +2821,17 @@ func (s *server) SetStatusMessage() http.HandlerFunc {
 // Sends a regular text message
 func (s *server) SendMessage() http.HandlerFunc {
 	type textStruct struct {
-		Phone         string
-		Body          string
-		LinkPreview   bool
-		Id            string
-		ContextInfo   waE2E.ContextInfo
-		MentionAll    bool
-		QuotedText    string         `json:"QuotedText,omitempty"`
-		QuotedMessage *waE2E.Message `json:"QuotedMessage,omitempty"`
+		Phone       string
+		Body        string
+		LinkPreview bool
+		// LinkPreviewURL, when set to a valid https URL, is fetched for the
+		// preview card instead of the first link in Body.
+		LinkPreviewURL string `json:"LinkPreviewURL,omitempty"`
+		Id             string
+		ContextInfo    waE2E.ContextInfo
+		MentionAll     bool
+		QuotedText     string         `json:"QuotedText,omitempty"`
+		QuotedMessage  *waE2E.Message `json:"QuotedMessage,omitempty"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
@@ -2858,7 +2874,7 @@ func (s *server) SendMessage() http.HandlerFunc {
 		if t.LinkPreview {
 			url = extractFirstURL(t.Body)
 			if url != "" {
-				og = getOpenGraphData(r.Context(), url, txtid)
+				og = getOpenGraphData(r.Context(), resolveLinkPreviewURL(url, t.LinkPreviewURL), txtid)
 			}
 		}
 		msg := &waE2E.Message{
@@ -5730,6 +5746,7 @@ func (s *server) ListUsers() http.HandlerFunc {
 				"history":              user.History.Int64,
 				"days_to_sync_history": user.DaysToSyncHistory,
 			}
+			addStartupPending(userMap, user.Id)
 			// Add proxy_config
 			proxyURL := user.ProxyURL.String
 			userMap["proxy_config"] = proxyConfigResponse(proxyURL, user.WebhookUseProxy)

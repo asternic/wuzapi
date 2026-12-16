@@ -459,6 +459,33 @@
           "response": []
         },
         {
+          "name": "Reset App State",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "token",
+                "value": "{{token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"Collections\": [\"regular_low\"],\n  \"Confirm\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/session/appstate/reset",
+              "host": ["{{baseUrl}}"],
+              "path": ["session", "appstate", "reset"]
+            },
+            "description": "Last resort for app state collections that never verify: asks the primary device to reset them. Logs out every linked device of the account, which must then be linked again."
+          },
+          "response": []
+        },
+        {
           "name": "Set Proxy",
           "request": {
             "method": "POST",

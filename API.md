@@ -669,6 +669,56 @@ Response:
 
 ```
 
+Staged startup connect: while a session waits for its turn ([`WUZAPI_STARTUP_CONNECT_GAP`](README.md#staged-startup-connect)), the response also carries `startupPending: true` and `startupConnectAt`, an RFC3339 estimate of when the session connects. Both fields are absent for every other session. The `/admin/users` rows carry them too.
+
+---
+
+## Reset app state collections
+
+Last resort for app state collections whose server snapshot never verifies (for
+example `mismatching LTHash` or `mismatching content MAC`) and that the primary
+device does not repair when asked for a fresh copy (see "App state recovery" in
+the README), so every write to them (`/chat/archive`, `/chat/unread`,
+`/chat/mute`, pins, labels) keeps failing with `409 conflict`. It sends
+whatsmeow's fatal app state exception notification to the primary device, which
+resets the given collections.
+
+**This logs out every linked device of the account, including this session.
+Each one must be linked again afterwards.** It is never sent automatically.
+
+Endpoint: _/session/appstate/reset_ (stdio `session.appstate.reset`)
+
+Method: **POST**
+
+* `Collections` (required): one or more of `critical_block`,
+  `critical_unblock_low`, `regular_high`, `regular`, `regular_low`. Duplicates
+  are ignored; an unknown name returns `400` with the valid names.
+* `Confirm` (required): must be `true`, otherwise `400`.
+
+The session must be connected and logged in (`500` otherwise). Unknown fields
+and trailing JSON are rejected.
+
+```
+curl -s -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Collections":["regular_low"],"Confirm":true}' http://localhost:8080/session/appstate/reset
+```
+
+Response:
+
+```json
+{
+  "code": 200,
+  "data": {
+    "Details": "App state reset requested; the primary device will log out all linked devices",
+    "Id": "3EB0C767D0D1A6F4FD29",
+    "Collections": ["regular_low"]
+  },
+  "success": true
+}
+```
+
+There is no other response: the primary device answers by logging out the
+linked devices.
+
 ---
 
 ## Gets QR code  
@@ -1117,6 +1167,11 @@ curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"
 Example sending a new message with link preview
 ```
 curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Phone":"5491155554444","Body":"Check my site? https://example.com", "Id": "90B2F8B13FAC8A9CF6B06E99C7834DC5","LinkPreview": true}' http://localhost:8080/chat/send/text
+```
+
+Example sending a link preview built from another URL (the card shows the Open Graph tags of `LinkPreviewURL`, but still points to the first link in `Body`; must be https, otherwise the link in `Body` is used)
+```
+curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Phone":"5491155554444","Body":"Offer https://example.com/short-link","LinkPreview": true,"LinkPreviewURL":"https://example.com/preview"}' http://localhost:8080/chat/send/text
 ```
 
 Example replying to some message:
