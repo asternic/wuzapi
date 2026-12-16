@@ -825,7 +825,7 @@ func extractFirstURL(text string) string {
 // card: the override when it is a valid https URL, otherwise the link found in the body.
 func resolveLinkPreviewURL(bodyURL, override string) string {
 	override = strings.TrimSpace(override)
-	if u, err := url.Parse(override); err == nil && u.Scheme == "https" && u.Host != "" {
+	if u, err := url.Parse(override); err == nil && u.Scheme == "https" && u.Hostname() != "" {
 		return override
 	}
 

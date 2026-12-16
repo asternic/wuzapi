@@ -19,6 +19,7 @@ func TestResolveLinkPreviewURL(t *testing.T) {
 		{"https override wins", "https://example.com/preview", "https://example.com/preview"},
 		{"http override ignored", "http://example.com/preview", body},
 		{"missing host ignored", "https://", body},
+		{"port without hostname ignored", "https://:443/card", body},
 		{"garbage override ignored", "not a url", body},
 		{"non-http scheme ignored", "file:///etc/passwd", body},
 	}
