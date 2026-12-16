@@ -820,6 +820,18 @@ func extractFirstURL(text string) string {
 
 	return match
 }
+
+// resolveLinkPreviewURL returns the URL whose Open Graph tags build the preview
+// card: the override when it is a valid https URL, otherwise the link found in the body.
+func resolveLinkPreviewURL(bodyURL, override string) string {
+	override = strings.TrimSpace(override)
+	if u, err := url.Parse(override); err == nil && u.Scheme == "https" && u.Host != "" {
+		return override
+	}
+
+	return bodyURL
+}
+
 func fetchOpenGraphData(ctx context.Context, urlStr string) openGraphResult {
 	pageData, _, err := fetchURLBytes(ctx, urlStr, openGraphPageMaxBytes)
 	if err != nil {

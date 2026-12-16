@@ -4300,6 +4300,10 @@ definitions:
         type: boolean
         description: "Set to true to enable link preview generation (default is false)"
         example: true
+      LinkPreviewURL:
+        type: string
+        description: "Optional https URL whose Open Graph tags build the preview card when LinkPreview is true. The card still points to the first link in Body. Ignored if not a valid https URL."
+        example: "https://example.com/preview"
       Id:
         type: string
         example: "ABCDABCD1234"

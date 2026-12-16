@@ -1169,6 +1169,11 @@ Example sending a new message with link preview
 curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Phone":"5491155554444","Body":"Check my site? https://example.com", "Id": "90B2F8B13FAC8A9CF6B06E99C7834DC5","LinkPreview": true}' http://localhost:8080/chat/send/text
 ```
 
+Example sending a link preview built from another URL (the card shows the Open Graph tags of `LinkPreviewURL`, but still points to the first link in `Body`; must be https, otherwise the link in `Body` is used)
+```
+curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"Phone":"5491155554444","Body":"Offer https://example.com/short-link","LinkPreview": true,"LinkPreviewURL":"https://example.com/preview"}' http://localhost:8080/chat/send/text
+```
+
 Example replying to some message:
 
 ```
