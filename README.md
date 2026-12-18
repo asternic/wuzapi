@@ -12,6 +12,17 @@ Whatsmeow does not use Puppeteer on headless Chrome, nor an Android emulator. It
 **Using this software in violation of WhatsApp’s Terms of Service can get your number banned**:  
 Be very careful—do not use this to send SPAM or anything similar. Use at your own risk. If you need to develop something for commercial purposes, contact a WhatsApp global solution provider and sign up for the WhatsApp Business API service instead.
 
+## Sponsor: Unipile
+
+<a href="https://www.unipile.com/communication-api/messaging-api/whatsapp-api/?utm_source=partner&amp;utm_medium=referral&amp;utm_campaign=wuzapi">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/sponsors/unipile-banner-whatsapp-dark.png">
+    <img src="./docs/sponsors/unipile-banner-whatsapp-light.png" alt="Unipile — hosted WhatsApp API">
+  </picture>
+</a>
+
+**Hosted WhatsApp API and MCP, no server to set up.** Connect your users' WhatsApp accounts by QR code, then send and receive messages through one API. Unipile runs the sessions and infrastructure for you. LinkedIn, email and calendar also available. GDPR, SOC 2 Type II. **[Try it free for 7 days →](https://www.unipile.com/communication-api/messaging-api/whatsapp-api/?utm_source=partner&utm_medium=referral&utm_campaign=wuzapi)**
+
 ## Available endpoints
 
 * **Session:** Connect, disconnect, and log out from WhatsApp. Retrieve connection status and QR codes for scanning.
