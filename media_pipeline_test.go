@@ -34,6 +34,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
 )
 
 func testMedia(t testing.TB, data []byte) *mediaFile {
@@ -657,6 +658,79 @@ func TestMediaUploadScratchLifecycle(t *testing.T) {
 	after, _ := os.ReadDir(source.store.dir)
 	if len(before) != len(after) {
 		t.Fatal("scratch file leaked")
+	}
+}
+
+// fakeRecipientUploader records which upload a recipient got. Its newsletter
+// upload reads the plaintext twice, as whatsmeow does (hash, then upload).
+type fakeRecipientUploader struct {
+	fakeMediaUploader
+	newsletter *bool
+}
+
+func (f fakeRecipientUploader) UploadNewsletterReader(ctx context.Context, r io.ReadSeeker, kind whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+	*f.newsletter = true
+	first, err := io.ReadAll(r)
+	if err != nil {
+		return whatsmeow.UploadResponse{}, err
+	}
+	if _, err = r.Seek(0, io.SeekStart); err != nil {
+		return whatsmeow.UploadResponse{}, err
+	}
+	second, err := io.ReadAll(r)
+	if err != nil {
+		return whatsmeow.UploadResponse{}, err
+	}
+	if !bytes.Equal(first, mediaBytes(f.t, f.source)) || !bytes.Equal(second, first) {
+		f.t.Error("newsletter upload did not read the plaintext twice")
+	}
+	return whatsmeow.UploadResponse{FileLength: uint64(len(second)), Handle: "fixture-handle"}, nil
+}
+
+func TestMediaUploadToNewsletterIsUnencrypted(t *testing.T) {
+	source := testMedia(t, []byte("channel photo"))
+	before, _ := os.ReadDir(source.store.dir)
+	for _, c := range []struct {
+		to         string
+		newsletter bool
+	}{
+		{"120363000000000000@newsletter", true},
+		{"5511999999999@s.whatsapp.net", false},
+		{"123456789@lid", false},
+		{"120363000000000000@g.us", false},
+	} {
+		t.Run(c.to, func(t *testing.T) {
+			to, err := types.ParseJID(c.to)
+			if err != nil {
+				t.Fatal(err)
+			}
+			usedNewsletter := false
+			response, err := uploadMediaTo(context.Background(), fakeRecipientUploader{fakeMediaUploader{t, source}, &usedNewsletter}, to, source, whatsmeow.MediaImage)
+			if err != nil || response.FileLength != uint64(source.Size) {
+				t.Fatalf("upload: %+v %v", response, err)
+			}
+			if usedNewsletter != c.newsletter {
+				t.Fatalf("newsletter upload used: %v, want %v", usedNewsletter, c.newsletter)
+			}
+			if c.newsletter && response.Handle != "fixture-handle" {
+				t.Fatalf("handle not returned: %+v", response)
+			}
+		})
+	}
+	after, _ := os.ReadDir(source.store.dir)
+	if len(before) != len(after) {
+		t.Fatal("upload left a file behind")
+	}
+}
+
+func TestMediaUploadToNewsletterCancelled(t *testing.T) {
+	source := testMedia(t, []byte("channel photo"))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	to, _ := types.ParseJID("120363000000000000@newsletter")
+	usedNewsletter := false
+	if _, err := uploadMediaTo(ctx, fakeRecipientUploader{fakeMediaUploader{t, source}, &usedNewsletter}, to, source, whatsmeow.MediaImage); err == nil {
+		t.Fatal("cancelled upload succeeded")
 	}
 }
 func TestMediaEndpointInvalidInputs(t *testing.T) {
