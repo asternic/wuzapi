@@ -13,6 +13,7 @@ import (
 
 	"github.com/vincent-petithory/dataurl"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // Office and OpenDocument files are ZIP or OLE containers, so sniffing reports
@@ -234,6 +235,52 @@ func uploadMedia(parent context.Context, client mediaUploader, media *mediaFile,
 	defer scratch.Close()
 	defer out.Close()
 	return client.UploadReader(ctx, contextReader{ctx, r}, out, kind)
+}
+
+// newsletterMediaUploader uploads media for WhatsApp channels (newsletters),
+// which take it unencrypted.
+type newsletterMediaUploader interface {
+	mediaUploader
+	UploadNewsletterReader(context.Context, io.ReadSeeker, whatsmeow.MediaType) (whatsmeow.UploadResponse, error)
+}
+
+// uploadMediaTo uploads media for the given recipient. Channel media is not
+// encrypted, so the response has no MediaKey or FileEncSHA256, and its Handle
+// must be sent as SendRequestExtra.MediaHandle. Other recipients use
+// uploadMedia unchanged.
+func uploadMediaTo(parent context.Context, client newsletterMediaUploader, to types.JID, media *mediaFile, kind whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+	if to.Server != types.NewsletterServer {
+		return uploadMedia(parent, client, media, kind)
+	}
+	ctx, cancel, err := mediaContext(parent)
+	if err != nil {
+		return whatsmeow.UploadResponse{}, err
+	}
+	defer cancel()
+	store, _ := getMediaStore()
+	release, err := store.acquire(ctx)
+	if err != nil {
+		return whatsmeow.UploadResponse{}, err
+	}
+	defer release()
+	r, err := media.Open()
+	if err != nil {
+		return whatsmeow.UploadResponse{}, err
+	}
+	defer r.Close()
+	// The plaintext is read twice (hash, then upload), so no scratch file is needed.
+	return client.UploadNewsletterReader(ctx, contextReadSeeker{contextReader{ctx, r}, r}, kind)
+}
+
+// contextReadSeeker stops reading once ctx is done, like contextReader, and
+// can seek back to read the file again.
+type contextReadSeeker struct {
+	contextReader
+	seeker io.Seeker
+}
+
+func (r contextReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	return r.seeker.Seek(offset, whence)
 }
 func mediaThumbnail(parent context.Context, media *mediaFile) ([]byte, error) {
 	ctx, cancel, err := mediaContext(parent)

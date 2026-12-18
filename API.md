@@ -2658,6 +2658,8 @@ All endpoints use the user `token` header and require a connected session.
 | GET | `/group/members/export` | `?groupJID=&format=csv` | JSON by default; CSV with jid, phone_number, lid, display_name, is_admin, is_super_admin. |
 | GET | `/group/stats` | `?groupJID=&days=30` | Messages per member, per day and per type, active and silent members, computed from this instance's message history (history must be enabled). |
 
+To post to a channel the account owns or administers, use the regular send endpoints with the channel JID as `Phone` (e.g. `120363000000000000@newsletter`), such as `/chat/send/text`, `/chat/send/image` and `/chat/send/video`. Media for a channel is uploaded unencrypted and sent with its media handle, as WhatsApp requires (`/chat/send/document`, `/chat/send/audio` and `/chat/send/sticker` do the same); media for other recipients is unchanged.
+
 Stdio methods: `newsletter.create`, `newsletter.info`, `newsletter.messages`, `newsletter.updates`, `newsletter.subscribe`, `newsletter.react`, `newsletter.markviewed`, `community.list`, `community.link`, `community.unlink`, `community.subgroups`, `community.participants`, `group.members.export`, `group.stats` (query parameters go in `params`).
 
 Group metrics use the WhatsApp send time (`sent_at`), falling back to the storage
