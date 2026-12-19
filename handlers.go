@@ -670,6 +670,7 @@ func (s *server) Logout() http.HandlerFunc {
 					if err := s.setDisconnectedState(txtid, false); err != nil {
 						log.Error().Err(err).Str("user_id", txtid).Msg("Failed to persist logout state")
 					}
+					clearDisappearingChats(s.db, txtid)
 					clientManager.DeleteWhatsmeowClient(txtid)
 					signalKill(txtid)
 				}
@@ -4971,7 +4972,9 @@ func (s *server) SetDisappearingTimer() http.HandlerFunc {
 			return
 		}
 
-		err = clientManager.GetWhatsmeowClient(txtid).SetDisappearingTimer(context.Background(), group, duration, time.Now())
+		now := time.Now()
+		waClient := clientManager.GetWhatsmeowClient(txtid)
+		err = waClient.SetDisappearingTimer(context.Background(), group, duration, now)
 
 		if err != nil {
 			log.Error().Str("error", fmt.Sprintf("%v", err)).Msg("failed to set disappearing timer")
@@ -4979,6 +4982,7 @@ func (s *server) SetDisappearingTimer() http.HandlerFunc {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(msg))
 			return
 		}
+		recordGroupTimer(txtid, waClient, group, duration, now)
 
 		response := map[string]interface{}{"Details": "Disappearing timer set successfully"}
 		responseJson, err := json.Marshal(response)
@@ -6269,7 +6273,18 @@ func (s *server) DeleteUser() http.HandlerFunc {
 		userID := vars["id"]
 
 		// Delete the user from the database
-		result, err := s.db.Exec("DELETE FROM users WHERE id=$1", userID)
+		tx, err := s.db.Beginx()
+		var result sql.Result
+		if err == nil {
+			defer tx.Rollback()
+			result, err = tx.Exec(tx.Rebind("DELETE FROM users WHERE id=?"), userID)
+			if err == nil {
+				_, err = tx.Exec(tx.Rebind("DELETE FROM disappearing_chats WHERE user_id=?"), userID)
+			}
+			if err == nil {
+				err = tx.Commit()
+			}
+		}
 		if err != nil {
 			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
 				"code":    http.StatusInternalServerError,
