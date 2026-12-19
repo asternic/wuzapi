@@ -183,6 +183,7 @@ type chatPresenceSender interface {
 // Never replay a failed send: its delivery may be uncertain. Preserve both the
 // original response and error while scheduling recovery for subsequent requests.
 func sendMessageWithRecovery(userID string, client messageSender, ctx context.Context, to types.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	applyDisappearing(userID, client, to, message)
 	response, err := client.SendMessage(ctx, to, message, extra...)
 	clientManager.requestSocketRecovery(userID, client, err)
 	return response, err
