@@ -734,6 +734,20 @@ because the no-op contact store does not report name changes; live `Contact`
 and chat-setting events can still be delivered. See
 [chat and contact event details](API.md#chat-and-contact-change-events).
 
+## Disappearing messages
+
+WhatsApp hides a message in a chat with a disappearing-message timer only when
+the sender stamps the timer on it. Set `WUZAPI_RESPECT_DISAPPEARING_MESSAGES=true`
+to have WuzAPI do that. It learns each chat's timer per account from group info
+events, history sync, ephemeral setting messages and the context of messages seen
+in the chat (including your own, sent from another device), stores it in the
+database (`disappearing_chats`), and adds it to text, media, contact, location,
+poll and similar messages sent there, keeping any quote or mention already set.
+Chats WuzAPI has not learnt a timer for are sent as before: there is no default
+timer. A timer change or switching it off is followed once WuzAPI sees it; an
+older setting never overrides a newer one. It is off by default, and while off
+nothing is learnt, stored or stamped. Rows are deleted with the user.
+
 ## Contact data minimization
 
 By default, whatsmeow stores each linked account's address book (saved contact

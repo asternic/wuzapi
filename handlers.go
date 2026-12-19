@@ -670,6 +670,7 @@ func (s *server) Logout() http.HandlerFunc {
 					if err := s.setDisconnectedState(txtid, false); err != nil {
 						log.Error().Err(err).Str("user_id", txtid).Msg("Failed to persist logout state")
 					}
+					clearDisappearingChats(s.db, txtid)
 					clientManager.DeleteWhatsmeowClient(txtid)
 					signalKill(txtid)
 				}
@@ -6269,7 +6270,18 @@ func (s *server) DeleteUser() http.HandlerFunc {
 		userID := vars["id"]
 
 		// Delete the user from the database
-		result, err := s.db.Exec("DELETE FROM users WHERE id=$1", userID)
+		tx, err := s.db.Beginx()
+		var result sql.Result
+		if err == nil {
+			defer tx.Rollback()
+			result, err = tx.Exec(tx.Rebind("DELETE FROM users WHERE id=?"), userID)
+			if err == nil {
+				_, err = tx.Exec(tx.Rebind("DELETE FROM disappearing_chats WHERE user_id=?"), userID)
+			}
+			if err == nil {
+				err = tx.Commit()
+			}
+		}
 		if err != nil {
 			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
 				"code":    http.StatusInternalServerError,

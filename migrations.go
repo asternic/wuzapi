@@ -121,7 +121,25 @@ var migrations = []Migration{
 		Name:  "unique_user_tokens",
 		UpSQL: uniqueUserTokensSQL,
 	},
+	{
+		ID:    19,
+		Name:  "add_disappearing_chats",
+		UpSQL: addDisappearingChatsSQL,
+	},
 }
+
+// The same statement runs on PostgreSQL and SQLite. An expiration of 0 is a
+// recorded "disabled" and is kept so an older setting cannot re-enable it.
+const addDisappearingChatsSQL = `
+CREATE TABLE IF NOT EXISTS disappearing_chats (
+    user_id TEXT NOT NULL,
+    chat_jid TEXT NOT NULL,
+    expiration INTEGER NOT NULL DEFAULT 0,
+    setting_timestamp BIGINT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, chat_jid)
+);
+`
 
 const addProxyPoolSQL = `
 -- PostgreSQL version
