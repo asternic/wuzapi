@@ -328,6 +328,9 @@ func (s *server) deleteUserAndHistory(userID string) error {
 	if _, err = tx.Exec(tx.Rebind("DELETE FROM message_history WHERE user_id=?"), userID); err != nil {
 		return err
 	}
+	if _, err = tx.Exec(tx.Rebind("DELETE FROM disappearing_chats WHERE user_id=?"), userID); err != nil {
+		return err
+	}
 	if err = tx.Commit(); err != nil {
 		return err
 	}

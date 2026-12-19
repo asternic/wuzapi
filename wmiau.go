@@ -1022,6 +1022,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		if mycli.WAClient.Store != nil && mycli.WAClient.Store.ID != nil {
 			jidStr = mycli.WAClient.Store.ID.ToNonAD().String()
 		}
+		// A fresh pairing is a new account state: timers learnt from the
+		// previous linked account must not follow it.
+		clearDisappearingChats(mycli.db, mycli.userID)
 		sqlStmt := mycli.db.Rebind(`UPDATE users SET jid=?, device_jid=? WHERE id=?`)
 		_, err := mycli.db.Exec(sqlStmt, jidStr, evt.ID.String(), mycli.userID)
 		if err != nil {
@@ -1053,6 +1056,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 
 		lastMessageCache.Set(mycli.userID, &evt.Info, cache.DefaultExpiration)
+		if disappearing != nil {
+			disappearing.learnFromMessage(mycli.userID, evt.Info.Chat, lidAliasesFor(mycli.WAClient), evt.Message, evt.Info.Timestamp)
+		}
 		myuserinfo, found := userinfocache.Get(mycli.token)
 		if !found {
 			err := mycli.db.Get(&s3Config, loadUserS3DeliverySQL, txtid)
@@ -1394,6 +1400,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "HistorySync"
 		dowebhook = 1
 
+		if disappearing != nil && evt.Data != nil {
+			go disappearing.learnFromHistorySync(mycli.userID, lidAliasesFor(mycli.WAClient), evt.Data)
+		}
+
 		// Save HistorySync messages to message_history table
 		if evt.Data != nil && evt.Data.Conversations != nil {
 			go func() {
@@ -1709,6 +1719,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "LoggedOut"
 		dowebhook = 1
 		log.Info().Str("reason", evt.Reason.String()).Msg("Logged out")
+		clearDisappearingChats(mycli.db, mycli.userID)
 		defer func() {
 			// Use a non-blocking send to prevent a deadlock if the receiver has already terminated.
 			signalKill(mycli.userID)
@@ -1788,6 +1799,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		log.Info().Str("messageID", evt.MessageID).Msg("Media retry event")
 	case *events.GroupInfo:
 		postmap["type"] = "GroupInfo"
+		if disappearing != nil {
+			disappearing.learnFromGroupInfo(mycli.userID, evt)
+		}
 		if changes := groupParticipantChanges(evt); len(changes) > 0 {
 			postmap["groupParticipants"] = changes
 		}

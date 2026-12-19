@@ -580,6 +580,10 @@ func main() {
 		os.Exit(1)
 	}
 
+	if disappearingMessagesEnabled() {
+		disappearing = newDisappearingStore(db)
+	}
+
 	serverMode := HTTP
 	if *mode == "stdio" {
 		serverMode = Stdio
