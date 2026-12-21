@@ -27,13 +27,35 @@ var (
 	// another goroutine's content frames. The broker then closes the whole
 	// connection with "unexpected_frame: expected content body, got non content
 	// body frame instead" and every event still in flight is lost.
-	rabbitMu sync.Mutex
+	rabbitMu     sync.Mutex
+	rabbitStopCh chan struct{}
 )
 
 const (
-	maxRetries    = 10
-	retryInterval = 3 * time.Second
+	maxRetries             = 10
+	retryInterval          = 3 * time.Second
+	rabbitMaxRetryInterval = 60 * time.Second
 )
+
+type rabbitConnLike interface {
+	NotifyClose(chan *amqp091.Error) chan *amqp091.Error
+	IsClosed() bool
+	Close() error
+}
+
+type rabbitChanLike interface {
+	NotifyClose(chan *amqp091.Error) chan *amqp091.Error
+	IsClosed() bool
+	Close() error
+}
+
+type rabbitSession struct {
+	conn      rabbitConnLike
+	channel   rabbitChanLike
+	connClose chan *amqp091.Error
+	chanClose chan *amqp091.Error
+	reopen    func() (rabbitChanLike, chan *amqp091.Error, error)
+}
 
 // Event producers can be tested without a live RabbitMQ broker.
 var publishEventToRabbit = sendToGlobalRabbit
@@ -50,11 +72,77 @@ func setRabbitConnection(conn *amqp091.Connection, channel *amqp091.Channel, ena
 	rabbitEnabled = enabled
 }
 
+// CloseRabbitMQ stops background reconnection and closes any open RabbitMQ
+// channel and connection cleanly. Safe to call when RabbitMQ is disabled.
+func CloseRabbitMQ() {
+	rabbitMu.Lock()
+	stopCh := rabbitStopCh
+	rabbitStopCh = nil
+	conn := rabbitConn
+	ch := rabbitChannel
+	rabbitConn = nil
+	rabbitChannel = nil
+	rabbitEnabled = false
+	rabbitMu.Unlock()
+
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if ch != nil {
+		_ = ch.Close()
+	}
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
 // rabbitIsEnabled reports whether publishing is currently possible.
 func rabbitIsEnabled() bool {
 	rabbitMu.Lock()
 	defer rabbitMu.Unlock()
 	return rabbitEnabled
+}
+
+func openRabbitSession(rabbitURL string) (*amqp091.Connection, *amqp091.Channel, *rabbitSession, error) {
+	conn, err := amqp091.Dial(rabbitURL)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	// Register NotifyClose synchronously with a buffered channel before any
+	// goroutine starts so rapid drops cannot be missed or block the client.
+	connClose := conn.NotifyClose(make(chan *amqp091.Error, 1))
+
+	channel, err := conn.Channel()
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, nil, err
+	}
+	chanClose := channel.NotifyClose(make(chan *amqp091.Error, 1))
+
+	session := &rabbitSession{
+		conn:      conn,
+		channel:   channel,
+		connClose: connClose,
+		chanClose: chanClose,
+		reopen: func() (rabbitChanLike, chan *amqp091.Error, error) {
+			newCh, chErr := conn.Channel()
+			if chErr != nil {
+				return nil, nil, chErr
+			}
+			newChClose := newCh.NotifyClose(make(chan *amqp091.Error, 1))
+			rabbitMu.Lock()
+			if rabbitConn != conn {
+				rabbitMu.Unlock()
+				_ = newCh.Close()
+				return nil, nil, amqp091.ErrClosed
+			}
+			rabbitChannel = newCh
+			rabbitEnabled = true
+			rabbitMu.Unlock()
+			return newCh, newChClose, nil
+		},
+	}
+	return conn, channel, session, nil
 }
 
 // Call this in main() or initialization
@@ -67,7 +155,7 @@ func InitRabbitMQ() {
 	}
 
 	if rabbitURL == "" {
-		rabbitEnabled = false
+		setRabbitConnection(nil, nil, false)
 		log.Info().Msg("RABBITMQ_URL is not set. RabbitMQ publishing disabled.")
 		return
 	}
@@ -79,7 +167,7 @@ func InitRabbitMQ() {
 			Int("max_retries", maxRetries).
 			Msg("Attempting to connect to RabbitMQ")
 
-		conn, err := amqp091.Dial(rabbitURL)
+		conn, channel, session, err := openRabbitSession(rabbitURL)
 		if err != nil {
 			log.Warn().
 				Err(err).
@@ -96,108 +184,163 @@ func InitRabbitMQ() {
 			}
 
 			// Last attempt failed
-			rabbitEnabled = false
+			setRabbitConnection(nil, nil, false)
 			log.Error().
 				Err(err).
 				Msg("Could not connect to RabbitMQ after all retries. RabbitMQ disabled.")
 			return
 		}
 
-		// Connection successful, attempt to open channel
-		channel, err := conn.Channel()
-		if err != nil {
-			conn.Close()
-			log.Warn().
-				Err(err).
-				Int("attempt", attempt).
-				Msg("Failed to open RabbitMQ channel")
-
-			if attempt < maxRetries {
-				log.Info().
-					Dur("retry_in", retryInterval).
-					Msg("Retrying RabbitMQ connection")
-				time.Sleep(retryInterval)
-				continue
-			}
-
-			// Last attempt failed
-			rabbitEnabled = false
-			log.Error().
-				Err(err).
-				Msg("Could not open RabbitMQ channel after all retries. RabbitMQ disabled.")
-			return
-		}
-
 		// Success!
-		setRabbitConnection(conn, channel, true)
+		rabbitMu.Lock()
+		if rabbitStopCh != nil {
+			close(rabbitStopCh)
+		}
+		stopCh := make(chan struct{})
+		rabbitStopCh = stopCh
+		rabbitConn = conn
+		rabbitChannel = channel
+		rabbitEnabled = true
+		rabbitMu.Unlock()
 
 		log.Info().
 			Str("queue", rabbitQueue).
 			Int("attempt", attempt).
 			Msg("RabbitMQ connection established successfully")
 
-		// Setup handler for automatic reconnection on errors
-		go handleConnectionErrors()
+		dial := func() (*rabbitSession, error) {
+			url := os.Getenv("RABBITMQ_URL")
+			newConn, newCh, newSession, dialErr := openRabbitSession(url)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			rabbitMu.Lock()
+			if rabbitStopCh != stopCh {
+				rabbitMu.Unlock()
+				_ = newCh.Close()
+				_ = newConn.Close()
+				return nil, amqp091.ErrClosed
+			}
+			rabbitConn = newConn
+			rabbitChannel = newCh
+			rabbitEnabled = true
+			rabbitMu.Unlock()
+			return newSession, nil
+		}
+		onDown := func() {
+			setRabbitConnection(nil, nil, false)
+		}
+		go runRabbitWatcher(stopCh, session, dial, onDown, retryInterval, rabbitMaxRetryInterval)
 		return
 	}
 }
 
-// Monitor connection errors and attempt reconnection
-func handleConnectionErrors() {
-	rabbitMu.Lock()
-	currentConn := rabbitConn
-	rabbitMu.Unlock()
+func runRabbitWatcher(
+	stopCh <-chan struct{},
+	session *rabbitSession,
+	dial func() (*rabbitSession, error),
+	onDown func(),
+	baseDelay, maxDelay time.Duration,
+) {
+	if baseDelay <= 0 {
+		baseDelay = retryInterval
+	}
+	if maxDelay < baseDelay {
+		maxDelay = baseDelay
+	}
 
-	notifyClose := currentConn.NotifyClose(make(chan *amqp091.Error))
-
-	for err := range notifyClose {
-		log.Error().
-			Err(err).
-			Msg("RabbitMQ connection closed unexpectedly. Attempting reconnection...")
-
-		// Clear the dead connection so no publisher can reach its channel.
-		setRabbitConnection(nil, nil, false)
-
-		// Attempt to reconnect
-		for attempt := 1; attempt <= maxRetries; attempt++ {
-			log.Info().
-				Int("attempt", attempt).
-				Msg("Reconnecting to RabbitMQ")
-
-			time.Sleep(retryInterval)
-
-			rabbitURL := os.Getenv("RABBITMQ_URL")
-			conn, err := amqp091.Dial(rabbitURL)
-			if err != nil {
-				log.Warn().
-					Err(err).
-					Int("attempt", attempt).
-					Msg("Reconnection failed")
-				continue
-			}
-
-			channel, err := conn.Channel()
-			if err != nil {
-				conn.Close()
-				log.Warn().
-					Err(err).
-					Int("attempt", attempt).
-					Msg("Failed to open channel on reconnection")
-				continue
-			}
-
-			// Reconnection successful
-			setRabbitConnection(conn, channel, true)
-
-			log.Info().Msg("RabbitMQ reconnected successfully")
-
-			// Restart monitoring
-			go handleConnectionErrors()
+	for {
+		if session == nil {
 			return
 		}
 
-		log.Error().Msg("Failed to reconnect to RabbitMQ after all retries")
-		return
+		needFullReconnect := false
+		if session.conn.IsClosed() {
+			log.Warn().Msg("RabbitMQ connection already closed; reconnecting")
+			needFullReconnect = true
+		} else if session.channel.IsClosed() {
+			log.Warn().Msg("RabbitMQ channel closed; attempting channel reopen")
+			if session.reopen != nil {
+				if newCh, newChClose, err := session.reopen(); err == nil {
+					session.channel = newCh
+					session.chanClose = newChClose
+					log.Info().Msg("RabbitMQ channel reopened successfully")
+					continue
+				} else {
+					log.Warn().Err(err).Msg("Failed to reopen RabbitMQ channel; falling back to full reconnect")
+				}
+			}
+			needFullReconnect = true
+		} else {
+			select {
+			case <-stopCh:
+				return
+			case err, ok := <-session.connClose:
+				if !ok || err == nil {
+					log.Warn().Msg("RabbitMQ connection closed cleanly; reconnecting")
+				} else {
+					log.Error().Err(err).Msg("RabbitMQ connection closed unexpectedly; reconnecting")
+				}
+				needFullReconnect = true
+			case err, ok := <-session.chanClose:
+				if !ok || err == nil {
+					log.Warn().Msg("RabbitMQ channel closed cleanly; attempting channel reopen")
+				} else {
+					log.Error().Err(err).Msg("RabbitMQ channel closed unexpectedly; attempting channel reopen")
+				}
+				if !session.conn.IsClosed() && session.reopen != nil {
+					if newCh, newChClose, reopenErr := session.reopen(); reopenErr == nil {
+						session.channel = newCh
+						session.chanClose = newChClose
+						log.Info().Msg("RabbitMQ channel reopened successfully")
+						continue
+					} else {
+						log.Warn().Err(reopenErr).Msg("Failed to reopen RabbitMQ channel; falling back to full reconnect")
+					}
+				}
+				needFullReconnect = true
+			}
+		}
+
+		if !needFullReconnect {
+			continue
+		}
+
+		if onDown != nil {
+			onDown()
+		}
+		if session.channel != nil {
+			_ = session.channel.Close()
+		}
+		if session.conn != nil {
+			_ = session.conn.Close()
+		}
+
+		delay := baseDelay
+		for attempt := 1; ; attempt++ {
+			timer := time.NewTimer(delay)
+			select {
+			case <-stopCh:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+
+			log.Info().Int("attempt", attempt).Dur("backoff", delay).Msg("Reconnecting to RabbitMQ")
+			newSession, err := dial()
+			if err != nil {
+				log.Warn().Err(err).Int("attempt", attempt).Msg("RabbitMQ reconnection failed")
+				delay *= 2
+				if delay > maxDelay {
+					delay = maxDelay
+				}
+				continue
+			}
+
+			log.Info().Int("attempt", attempt).Msg("RabbitMQ reconnected successfully")
+			session = newSession
+			break
+		}
 	}
 }
 
@@ -213,7 +356,7 @@ func PublishToRabbit(data []byte, queueOverride ...string) error {
 }
 
 func publishToRabbitLocked(data []byte, queueOverride ...string) error {
-	if !rabbitEnabled {
+	if !rabbitEnabled || rabbitChannel == nil {
 		return nil
 	}
 	channel := rabbitChannel
