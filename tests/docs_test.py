@@ -57,5 +57,32 @@ class DocumentationTests(unittest.TestCase):
                 json.loads(decoded)
         self.assertEqual(self.html.count('id="labels"'),1)
 
+    def test_community_newsletter_and_group_metric_routes_documented(self):
+        routes = (ROOT / 'routes.go').read_text()
+        expected = {
+            '/newsletter/create': 'post',
+            '/newsletter/info': 'get',
+            '/newsletter/messages': 'get',
+            '/newsletter/updates': 'get',
+            '/newsletter/subscribe': 'post',
+            '/newsletter/react': 'post',
+            '/newsletter/markviewed': 'post',
+            '/community/list': 'get',
+            '/community/link': 'post',
+            '/community/unlink': 'post',
+            '/community/subgroups': 'get',
+            '/community/participants': 'get',
+            '/group/members/export': 'get',
+            '/group/stats': 'get',
+        }
+        for path, method in expected.items():
+            with self.subTest(path=path, method=method):
+                self.assertIn('"' + path + '"', routes)
+                self.assertIn(path, self.spec['paths'])
+                operation = self.spec['paths'][path][method]
+                self.assertEqual(operation['security'], [{'ApiKeyAuth': []}])
+                self.assertIn('200', operation['responses'])
+                self.assertIn('stdio', operation['description'].lower())
+
 if __name__ == '__main__':
     unittest.main()
