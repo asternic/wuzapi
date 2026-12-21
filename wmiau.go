@@ -138,9 +138,10 @@ func safeGo(name string, fn func()) {
 
 // PendingPasskeyState holds the state of an in-progress passkey pairing.
 type PendingPasskeyState struct {
-	Request   *events.PairPasskeyRequest
-	Client    *whatsmeow.Client
-	CreatedAt time.Time
+	Request      *events.PairPasskeyRequest
+	Confirmation *events.PairPasskeyConfirmation
+	Client       *whatsmeow.Client
+	CreatedAt    time.Time
 }
 
 // passkeyStateTTL is how long a pending passkey request lives before being
@@ -831,6 +832,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					signalKill(userID)
 				} else if evt.Event == "success" {
 					paired = true
+					deletePendingPasskeyForClient(userID, client)
 					log.Info().Msg("QR pairing ok!")
 					// Clear QR code after pairing
 					sqlStmt := `UPDATE users SET qrcode='', connected=1 WHERE id=$1`
@@ -840,42 +842,10 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					} else {
 						updateCachedQRCode(token, "")
 					}
-				} else if evt.Event == "passkey-request" {
-					if evt.PasskeyRequest != nil {
-						storePendingPasskey(userID, &PendingPasskeyState{
-							Request: evt.PasskeyRequest,
-							Client:  client,
-						})
-						postmap := make(map[string]interface{})
-						postmap["event"] = "passkey-request"
-						postmap["type"] = "PasskeyRequest"
-						postmap["publicKey"] = evt.PasskeyRequest.PublicKey
-						sendEventWithWebHook(&mycli, postmap, "")
-						log.Info().Msg("Passkey request received, sent to frontend")
-					}
-				} else if evt.Event == "passkey-confirmation" {
-					if evt.PasskeyConfirmation != nil {
-						if evt.PasskeyConfirmation.SkipHandoffUX {
-							log.Info().Msg("Passkey confirmation: SkipHandoffUX=true, auto-confirming")
-							go func() {
-								ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-								defer cancel()
-								if err := client.SendPasskeyConfirmation(ctx); err != nil {
-									log.Error().Err(err).Msg("Failed to auto-confirm passkey")
-								} else {
-									log.Info().Msg("Auto-confirmed passkey successfully")
-								}
-							}()
-						} else {
-							postmap := make(map[string]interface{})
-							postmap["event"] = "passkey-confirmation"
-							postmap["type"] = "PasskeyConfirmation"
-							postmap["code"] = evt.PasskeyConfirmation.Code
-							postmap["skipHandoffUX"] = evt.PasskeyConfirmation.SkipHandoffUX
-							sendEventWithWebHook(&mycli, postmap, "")
-							log.Info().Msg("Passkey confirmation code sent to frontend")
-						}
-					}
+				} else if evt.Event == "passkey-request" || evt.Event == "passkey-confirmation" {
+					// Handled once in myEventHandler to avoid duplicate webhooks and state races.
+					// whatsmeow's GetQRChannel already auto-confirms when SkipHandoffUX is true.
+					log.Debug().Str("event", evt.Event).Msg("Passkey QR channel event received")
 				} else if evt.Event == "error" {
 					log.Error().Str("event", evt.Event).Interface("error", evt.Error).Msg("QR channel error")
 					postmap := make(map[string]interface{})
@@ -1963,16 +1933,31 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "PasskeyRequest"
 		postmap["publicKey"] = evt.PublicKey
 		dowebhook = 1
-		log.Info().Msg("Passkey request received (event handler)")
+		log.Info().Msg("Passkey request received")
 	case *events.PairPasskeyConfirmation:
+		if evt.SkipHandoffUX {
+			// whatsmeow's GetQRChannel automatically confirms when SkipHandoffUX is true.
+			deletePendingPasskeyForClient(mycli.userID, mycli.WAClient)
+			log.Info().Msg("Passkey confirmation: SkipHandoffUX=true, handled automatically by whatsmeow")
+			return
+		}
+		storePendingPasskey(mycli.userID, &PendingPasskeyState{
+			Confirmation: evt,
+			Client:       mycli.WAClient,
+		})
 		postmap["type"] = "PasskeyConfirmation"
 		postmap["code"] = evt.Code
 		postmap["skipHandoffUX"] = evt.SkipHandoffUX
 		dowebhook = 1
 		log.Info().Bool("skipHandoffUX", evt.SkipHandoffUX).Msg("Passkey confirmation received")
 	case *events.PairPasskeyError:
+		if !evt.Continuation {
+			deletePendingPasskeyForClient(mycli.userID, mycli.WAClient)
+		}
 		postmap["type"] = "PairPasskeyError"
-		postmap["error"] = evt.Error.Error()
+		if evt.Error != nil {
+			postmap["error"] = evt.Error.Error()
+		}
 		postmap["continuation"] = evt.Continuation
 		dowebhook = 1
 		log.Warn().Err(evt.Error).Bool("continuation", evt.Continuation).Msg("Passkey pairing error")

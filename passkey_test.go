@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-resty/resty/v2"
 	"github.com/gorilla/mux"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
@@ -580,4 +581,154 @@ func TestPasskeyResponseAndConfirmSuccessReturnJSONWithoutPanic(t *testing.T) {
 			t.Fatal("expected pending passkey state to be cleared after confirm")
 		}
 	})
+}
+
+func TestPasskeyEventTypesAreSupported(t *testing.T) {
+	for _, ev := range []string{"PasskeyRequest", "PasskeyConfirmation", "PairPasskeyError"} {
+		if !isValidEventType(ev) {
+			t.Fatalf("event type %q is not in supportedEventTypes", ev)
+		}
+	}
+}
+
+func TestPasskeyEndToEndResponseThenConfirmationThenConfirm(t *testing.T) {
+	resetPasskeyMap(t)
+	t.Setenv("WEBHOOK_FORMAT", "json")
+	s := makeTestServer(t)
+
+	webhooks := make(chan map[string]interface{}, 8)
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+			webhooks <- payload
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	const userID, token = "pk-e2e-user", "pk-e2e-token"
+	userinfocache.SetDefault(token, Values{m: map[string]string{
+		"Id":      userID,
+		"Token":   token,
+		"Name":    "PasskeyUser",
+		"Events":  "PasskeyRequest,PasskeyConfirmation,PairPasskeyError",
+		"Webhook": hookSrv.URL,
+	}})
+	clientManager.SetHTTPClient(userID, resty.New())
+	t.Cleanup(func() {
+		userinfocache.Delete(token)
+		clientManager.DeleteHTTPClient(userID)
+	})
+
+	dummyClient := &whatsmeow.Client{}
+	mycli := &MyClient{WAClient: dummyClient, userID: userID, token: token, db: s.db, s: s}
+
+	// Step 1: PairPasskeyRequest arrives.
+	fakePK := &types.WebAuthnPublicKey{RelyingPartID: "whatsapp.com", Timeout: 600000}
+	mycli.myEventHandler(&events.PairPasskeyRequest{PublicKey: fakePK})
+
+	select {
+	case ev := <-webhooks:
+		if ev["type"] != "PasskeyRequest" {
+			t.Fatalf("expected PasskeyRequest webhook, got %v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not receive PasskeyRequest webhook")
+	}
+
+	// Step 2: Frontend sends PasskeyResponse (consumes the request).
+	respHandler := s.passkeyResponseHandler(func(ctx context.Context, client *whatsmeow.Client, resp *types.WebAuthnResponse) error {
+		if client != dummyClient {
+			t.Fatal("unexpected client in PasskeyResponse")
+		}
+		return nil
+	})
+	respReq := injectUserInfo(httptest.NewRequest(http.MethodPost, "/session/passkey-response", strings.NewReader(`{"response":{}}`)), userID)
+	respRec := httptest.NewRecorder()
+	respHandler(respRec, respReq)
+	if respRec.Code != http.StatusOK {
+		t.Fatalf("PasskeyResponse status = %d, body = %s", respRec.Code, respRec.Body.String())
+	}
+
+	// Step 3: WhatsApp sends PairPasskeyConfirmation (SkipHandoffUX=false).
+	mycli.myEventHandler(&events.PairPasskeyConfirmation{Code: "1234-5678", SkipHandoffUX: false})
+
+	select {
+	case ev := <-webhooks:
+		if ev["type"] != "PasskeyConfirmation" || ev["code"] != "1234-5678" {
+			t.Fatalf("expected PasskeyConfirmation webhook with code 1234-5678, got %v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not receive PasskeyConfirmation webhook")
+	}
+
+	// GetPasskeyStatus should report passkeyPending=false because the WebAuthn request was already consumed.
+	stReq := injectUserInfo(httptest.NewRequest(http.MethodGet, "/session/passkey-status", nil), userID)
+	stRec := httptest.NewRecorder()
+	s.GetPasskeyStatus()(stRec, stReq)
+	if data := getData(t, stRec); data["passkeyPending"] != false {
+		t.Fatalf("expected passkeyPending=false during confirmation stage, got %v", data["passkeyPending"])
+	}
+
+	// Step 4: Frontend calls PasskeyConfirm — must succeed instead of 400!
+	confirmHandler := s.passkeyConfirmHandler(func(ctx context.Context, client *whatsmeow.Client) error {
+		if client != dummyClient {
+			t.Fatal("unexpected client in PasskeyConfirm")
+		}
+		return nil
+	})
+	confirmReq := injectUserInfo(httptest.NewRequest(http.MethodPost, "/session/passkey-confirm", nil), userID)
+	confirmRec := httptest.NewRecorder()
+	confirmHandler(confirmRec, confirmReq)
+	if confirmRec.Code != http.StatusOK {
+		t.Fatalf("PasskeyConfirm status = %d, want 200 (%s)", confirmRec.Code, confirmRec.Body.String())
+	}
+	if peekPendingPasskey(userID) != nil {
+		t.Fatal("expected pending passkey state to be cleared after PasskeyConfirm")
+	}
+}
+
+func TestPasskeyConfirmationSkipHandoffUXSuppressesWebhookAndClearsState(t *testing.T) {
+	resetPasskeyMap(t)
+	t.Setenv("WEBHOOK_FORMAT", "json")
+	s := makeTestServer(t)
+
+	webhooks := make(chan map[string]interface{}, 4)
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+			webhooks <- payload
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	const userID, token = "pk-skip-ux-user", "pk-skip-ux-token"
+	userinfocache.SetDefault(token, Values{m: map[string]string{
+		"Id":      userID,
+		"Token":   token,
+		"Name":    "SkipUXUser",
+		"Events":  "All",
+		"Webhook": hookSrv.URL,
+	}})
+	clientManager.SetHTTPClient(userID, resty.New())
+	t.Cleanup(func() {
+		userinfocache.Delete(token)
+		clientManager.DeleteHTTPClient(userID)
+	})
+
+	dummyClient := &whatsmeow.Client{}
+	storePendingPasskey(userID, &PendingPasskeyState{Request: &events.PairPasskeyRequest{}, Client: dummyClient})
+	mycli := &MyClient{WAClient: dummyClient, userID: userID, token: token, db: s.db, s: s}
+
+	mycli.myEventHandler(&events.PairPasskeyConfirmation{Code: "9999", SkipHandoffUX: true})
+
+	if peekPendingPasskey(userID) != nil {
+		t.Fatal("expected SkipHandoffUX confirmation to clear pending passkey state")
+	}
+	select {
+	case ev := <-webhooks:
+		t.Fatalf("unexpected webhook emitted for SkipHandoffUX=true: %v", ev)
+	case <-time.After(150 * time.Millisecond):
+	}
 }
