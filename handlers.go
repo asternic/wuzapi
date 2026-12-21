@@ -3634,7 +3634,8 @@ func (s *server) GetUser() http.HandlerFunc {
 
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -3654,13 +3655,14 @@ func (s *server) GetUser() http.HandlerFunc {
 
 		var jids []types.JID
 		for _, arg := range t.Phone {
-			jid, err := types.ParseJID(arg)
-			if err != nil {
+			jid, ok := parseJID(strings.TrimSpace(arg))
+			if !ok {
+				s.Respond(w, r, http.StatusBadRequest, fmt.Errorf("could not parse Phone: %q", arg))
 				return
 			}
 			jids = append(jids, jid)
 		}
-		resp, err := clientManager.GetWhatsmeowClient(txtid).GetUserInfo(context.Background(), jids)
+		resp, err := client.GetUserInfo(context.Background(), jids)
 
 		if err != nil {
 			msg := fmt.Sprintf("Failed to get user info: %v", err)
@@ -6272,12 +6274,15 @@ func (s *server) DeleteUser() http.HandlerFunc {
 		vars := mux.Vars(r)
 		userID := vars["id"]
 
-		// Delete the user from the database
+		// Delete the user and associated history/timers atomically from the database
 		tx, err := s.db.Beginx()
 		var result sql.Result
 		if err == nil {
 			defer tx.Rollback()
 			result, err = tx.Exec(tx.Rebind("DELETE FROM users WHERE id=?"), userID)
+			if err == nil {
+				_, err = tx.Exec(tx.Rebind("DELETE FROM message_history WHERE user_id=?"), userID)
+			}
 			if err == nil {
 				_, err = tx.Exec(tx.Rebind("DELETE FROM disappearing_chats WHERE user_id=?"), userID)
 			}
@@ -6313,6 +6318,14 @@ func (s *server) DeleteUser() http.HandlerFunc {
 			})
 			return
 		}
+		s.historySavesMu.Lock()
+		for key := range s.historySaves {
+			if key.userID == userID {
+				delete(s.historySaves, key)
+			}
+		}
+		s.historySavesMu.Unlock()
+		GetS3Manager().RemoveClient(userID)
 		invalidateCachedUserInfo(userID)
 		s.respondWithJSON(w, http.StatusOK, map[string]interface{}{
 			"code":    http.StatusOK,
@@ -6421,12 +6434,15 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 			}
 		}
 
-		// 2. Query S3 config before deleting the user
+		// 2. Query S3 config and ensure lazy S3 client is loaded BEFORE deleting the DB row
 		var s3Enabled bool
-		err = s.db.QueryRow("SELECT s3_enabled FROM users WHERE id = $1", id).Scan(&s3Enabled)
+		err = s.db.QueryRow("SELECT COALESCE(s3_enabled, false) FROM users WHERE id = $1", id).Scan(&s3Enabled)
 		if err != nil {
 			log.Error().Err(err).Str("id", id).Msg("problem retrieving user s3 configuration")
 			// Continue anyway since we have the ID to delete local files
+		}
+		if s3Enabled {
+			GetS3Manager().EnsureClientFromDB(id)
 		}
 
 		// Delete the user and history atomically. History writers lock the same
@@ -6443,6 +6459,7 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 		}
 
 		// 4. Cleanup from memory
+		defer GetS3Manager().RemoveClient(id)
 		clientManager.DeleteWhatsmeowClient(id)
 		clientManager.DeleteMyClient(id)
 		clientManager.DeleteHTTPClient(id)

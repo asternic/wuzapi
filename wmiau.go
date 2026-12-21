@@ -1046,8 +1046,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 
 	case *events.StreamReplaced:
+		postmap["type"] = "StreamReplaced"
+		dowebhook = 1
 		log.Info().Msg("Received StreamReplaced event")
-		return
 	case *events.Message:
 
 		var s3Config struct {
@@ -1089,7 +1090,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		if evt.IsViewOnce {
 			metaParts = append(metaParts, "view once")
 		}
-		if evt.IsViewOnce {
+		if evt.IsEphemeral {
 			metaParts = append(metaParts, "ephemeral")
 		}
 
@@ -1280,7 +1281,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					if contextInfo := ext.GetContextInfo(); contextInfo != nil && contextInfo.GetStanzaID() != "" {
 						replyToMessageID = contextInfo.GetStanzaID()
 					}
-				} else {
+				} else if textContent == "" {
 					textContent = caption
 				}
 
@@ -1976,6 +1977,13 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["continuation"] = evt.Continuation
 		dowebhook = 1
 		log.Warn().Err(evt.Error).Bool("continuation", evt.Continuation).Msg("Passkey pairing error")
+	case *events.NotifyAccountReachoutTimelock:
+		postmap["type"] = "AccountReachoutTimelock"
+		dowebhook = 1
+		log.Warn().
+			Str("enforcementType", evt.EnforcementType).
+			Bool("isActive", evt.IsActive).
+			Msg("Account reachout timelock notification received")
 	default:
 		// Unhandled events may contain personal data. Keep the diagnostic
 		// limited to the type, including for newly introduced event types.
