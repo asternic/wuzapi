@@ -988,10 +988,14 @@ func (s *server) GetStatus() http.HandlerFunc {
 			s3Config["media_delivery"] = s3MediaDelivery
 			s3Config["retention_days"] = s3RetentionDays
 			hmacConfigured = len(hmacKey) > 0
-		} else if err != sql.ErrNoRows {
-			log.Warn().Err(err).Str("user_id", txtid).Msg("Failed to query user config for status")
+		} else {
+			if err != sql.ErrNoRows {
+				log.Warn().Err(err).Str("user_id", txtid).Msg("Failed to query user config for status")
+			}
+			proxyURL = userInfo.Get("Proxy")
 		}
-		proxyConfig := proxyConfigResponse(proxyURL, webhookUseProxy)
+		maskedProxyURL := maskProxyURL(proxyURL)
+		proxyConfig := proxyConfigResponse(maskedProxyURL, webhookUseProxy)
 
 		var daysToSyncHistory int
 		if err := s.db.Get(&daysToSyncHistory, s.db.Rebind("SELECT COALESCE(days_to_sync_history, 0) FROM users WHERE id = ?"), txtid); err != nil {
@@ -1015,7 +1019,7 @@ func (s *server) GetStatus() http.HandlerFunc {
 			"jid":                  jid,
 			"webhook":              userInfo.Get("Webhook"),
 			"events":               userInfo.Get("Events"),
-			"proxy_url":            userInfo.Get("Proxy"),
+			"proxy_url":            maskedProxyURL,
 			"proxy_pool_id":        proxyPoolID,
 			"qrcode":               userInfo.Get("Qrcode"),
 			"passkeyPending":       passkeyPending,
@@ -6681,19 +6685,27 @@ func (s *server) SetProxy() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		// Check if client exists and is connected
-		proxyPoolMu.Lock()
-		defer proxyPoolMu.Unlock()
-		if sessionActive(txtid) {
-			s.Respond(w, r, http.StatusBadRequest, errSessionActive)
-			return
-		}
-
 		decoder := json.NewDecoder(r.Body)
 		var t proxyStruct
 		err := decoder.Decode(&t)
 		if err != nil {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("could not decode payload"))
+			return
+		}
+
+		// Validate proxy URL before acquiring global proxyPoolMu.
+		if t.Enable {
+			if err := validateProxyURL(t.ProxyURL); err != nil {
+				s.Respond(w, r, http.StatusBadRequest, err)
+				return
+			}
+		}
+
+		// Check if client exists and is connected
+		proxyPoolMu.Lock()
+		defer proxyPoolMu.Unlock()
+		if sessionActive(txtid) {
+			s.Respond(w, r, http.StatusBadRequest, errSessionActive)
 			return
 		}
 
@@ -6724,12 +6736,6 @@ func (s *server) SetProxy() http.HandlerFunc {
 			} else {
 				s.Respond(w, r, http.StatusOK, string(responseJson))
 			}
-			return
-		}
-
-		// Validate proxy URL (only http and socks5 proxies are allowed)
-		if err := validateProxyURL(t.ProxyURL); err != nil {
-			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
 
