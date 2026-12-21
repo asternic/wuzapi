@@ -233,23 +233,23 @@ func ensureS3ClientForUser(userID string) {
 }
 
 func sendToGlobalWebHook(jsonData []byte, token string, userID string) {
-	jsonDataStr := string(jsonData)
-
-	instance_name := ""
-	userinfo, found := userinfocache.Get(token)
-	if found {
-		instance_name = userinfo.(Values).Get("Name")
+	instanceName := ""
+	if userinfo, found := userinfocache.Get(token); found {
+		instanceName = userinfo.(Values).Get("Name")
 	}
+	sendToGlobalWebHookWithClient(clientManager.GetHTTPClient(userID), jsonData, userID, instanceName)
+}
 
+func sendToGlobalWebHookWithClient(client *resty.Client, jsonData []byte, userID string, instanceName string) {
 	if *globalWebhook != "" {
 		log.Info().Msg("Calling global webhook")
 		// Add extra information for the global webhook
 		globalData := map[string]string{
-			"jsonData":     jsonDataStr,
+			"jsonData":     string(jsonData),
 			"userID":       userID,
-			"instanceName": instance_name,
+			"instanceName": instanceName,
 		}
-		callHookWithHmac(*globalWebhook, globalData, userID, globalHMACKeyEncrypted)
+		postHookWithHmac(client, *globalWebhook, globalData, userID, globalHMACKeyEncrypted)
 	}
 }
 
@@ -403,10 +403,14 @@ func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path 
 		return
 	}
 
-	// Get HMAC key for this user
+	// Get HMAC key and instance name for this user synchronously before any
+	// goroutine dispatch or session teardown can clear cache/HTTP client.
 	var encryptedHmacKey []byte
+	instanceName := ""
 	if userinfo, found := userinfocache.Get(mycli.token); found {
-		encryptedB64 := userinfo.(Values).Get("HmacKeyEncrypted")
+		vals := userinfo.(Values)
+		instanceName = vals.Get("Name")
+		encryptedB64 := vals.Get("HmacKeyEncrypted")
 		if encryptedB64 != "" {
 			var err error
 			encryptedHmacKey, err = base64.StdEncoding.DecodeString(encryptedB64)
@@ -418,8 +422,12 @@ func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path 
 
 	sendToUserWebHookWithHmac(webhookurl, path, jsonData, mycli.userID, mycli.token, encryptedHmacKey)
 
-	// Get global webhook if configured
-	safeGo("sendToGlobalWebHook", func() { sendToGlobalWebHook(jsonData, mycli.token, mycli.userID) })
+	// Capture HTTP client synchronously so terminal events (LoggedOut/QRTimeout)
+	// still reach the global webhook if session teardown removes the client.
+	httpClient := clientManager.GetHTTPClient(mycli.userID)
+	safeGo("sendToGlobalWebHook", func() {
+		sendToGlobalWebHookWithClient(httpClient, jsonData, mycli.userID, instanceName)
+	})
 
 	// API sends already publish the legacy Message event in
 	// publishSentMessageEvent. SendMessage adds webhook/stdio delivery only.
@@ -1403,12 +1411,27 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		if disappearing != nil && evt.Data != nil {
 			// The account is read now, not in the goroutine: a sync that outlives a
 			// re-pairing must still write under the account it came from.
-			go disappearing.learnFromHistorySync(mycli.userID, ownAccountJID(mycli.WAClient), lidAliasesFor(mycli.WAClient), evt.Data)
+			ownerJID := ownAccountJID(mycli.WAClient)
+			aliases := lidAliasesFor(mycli.WAClient)
+			safeGo("disappearing-history-sync", func() {
+				disappearing.learnFromHistorySync(mycli.userID, ownerJID, aliases, evt.Data)
+			})
 		}
 
 		// Save HistorySync messages to message_history table
 		if evt.Data != nil && evt.Data.Conversations != nil {
-			go func() {
+			// Snapshot store fields synchronously before spawning the background
+			// goroutine so concurrent Logout/Device.Delete cannot race on Store.ID
+			// or Store.Contacts.
+			accountOwnerJID := ""
+			var contactsStore store.ContactStore
+			if mycli.WAClient != nil && mycli.WAClient.Store != nil {
+				if owner := mycli.WAClient.Store.GetJID(); !owner.IsEmpty() {
+					accountOwnerJID = owner.ToNonAD().String()
+				}
+				contactsStore = mycli.WAClient.Store.Contacts
+			}
+			safeGo("history-sync-save", func() {
 
 				// Local retention does not control HistorySync webhook delivery.
 				// Avoid processing disabled/deleted users; each insert rechecks the
@@ -1423,12 +1446,6 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				}
 				if limit <= 0 {
 					return
-				}
-
-				// Get the account owner's JID for messages sent by the instance
-				accountOwnerJID := ""
-				if mycli.WAClient.Store != nil && mycli.WAClient.Store.ID != nil {
-					accountOwnerJID = mycli.WAClient.Store.ID.ToNonAD().String()
 				}
 
 				savedCount := 0
@@ -1628,11 +1645,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 						// Try to get PushName from store if available
 						pushName := ""
-						if !isFromMe && senderJIDForInfo.User != "" {
-							if mycli.WAClient != nil && mycli.WAClient.Store != nil {
-								if contact, err := mycli.WAClient.Store.Contacts.GetContact(context.Background(), senderJIDForInfo); err == nil {
-									pushName = contact.PushName
-								}
+						if !isFromMe && senderJIDForInfo.User != "" && contactsStore != nil {
+							if contact, err := contactsStore.GetContact(context.Background(), senderJIDForInfo); err == nil {
+								pushName = contact.PushName
 							}
 						}
 
@@ -1712,7 +1727,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 						Int("savedCount", savedCount).
 						Msg("Saved HistorySync messages to message_history")
 				}
-			}()
+			})
 		}
 
 	case *events.AppState:
