@@ -161,10 +161,38 @@ func TestPairingReappliesContactPrivacyAfterTheDeviceIsSaved(t *testing.T) {
 		if err := device.Save(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if _, discarded := device.Contacts.(discardContactStore); discarded {
-			t.Fatal("expected the first save of a new device to install the SQL stores")
+		if _, discarded := device.Contacts.(discardContactStore); !discarded {
+			t.Fatalf("contacts store immediately after Save() is %T, want discardContactStore", device.Contacts)
+		}
+		if _, discarded := device.ChatSettings.(discardChatSettingsStore); !discarded {
+			t.Fatalf("chat settings store immediately after Save() is %T, want discardChatSettingsStore", device.ChatSettings)
 		}
 
+		// WASA root secret must still delegate to the newly initialized SQL store.
+		chat := types.NewJID("15557654321", types.DefaultUserServer)
+		if err := device.ChatSettings.PutWASARootSecretID(context.Background(), chat, "wasa-secret-1"); err != nil {
+			t.Fatalf("PutWASARootSecretID after Save(): %v", err)
+		}
+		gotSecret, err := device.ChatSettings.GetWASARootSecretID(context.Background(), chat)
+		if err != nil || gotSecret != "wasa-secret-1" {
+			t.Fatalf("GetWASARootSecretID after Save() = %q, %v; want wasa-secret-1", gotSecret, err)
+		}
+		// Writing a contact or pinned setting must not persist anything.
+		if err := device.Contacts.PutContactName(context.Background(), chat, "Alice", "Alice"); err != nil {
+			t.Fatalf("PutContactName: %v", err)
+		}
+		if err := device.ChatSettings.PutPinned(context.Background(), chat, true); err != nil {
+			t.Fatalf("PutPinned: %v", err)
+		}
+		var contactRows, pinnedRows int
+		if err := db.Get(&contactRows, "SELECT COUNT(*) FROM whatsmeow_contacts"); err != nil || contactRows != 0 {
+			t.Fatalf("expected 0 whatsmeow_contacts rows, got %d (err=%v)", contactRows, err)
+		}
+		if err := db.Get(&pinnedRows, "SELECT COUNT(*) FROM whatsmeow_chat_settings WHERE pinned = true"); err != nil || pinnedRows != 0 {
+			t.Fatalf("expected 0 pinned whatsmeow_chat_settings rows, got %d (err=%v)", pinnedRows, err)
+		}
+
+		// PairSuccess must leave privacy stores intact without racing or double-wrapping.
 		insertDeviceTestUser(t, s, "paired", "", "")
 		client := &MyClient{WAClient: whatsmeow.NewClient(device, nil), userID: "paired", token: "paired", db: db, s: s}
 		client.myEventHandler(&events.PairSuccess{ID: jid})
@@ -172,8 +200,12 @@ func TestPairingReappliesContactPrivacyAfterTheDeviceIsSaved(t *testing.T) {
 		if _, discarded := device.Contacts.(discardContactStore); !discarded {
 			t.Fatalf("contacts store after pairing is %T", device.Contacts)
 		}
-		if _, discarded := device.ChatSettings.(discardChatSettingsStore); !discarded {
+		wrapped, ok := device.ChatSettings.(discardChatSettingsStore)
+		if !ok {
 			t.Fatalf("chat settings store after pairing is %T", device.ChatSettings)
+		}
+		if _, doubleWrapped := wrapped.ChatSettingsStore.(discardChatSettingsStore); doubleWrapped {
+			t.Fatal("chat settings store was double-wrapped")
 		}
 	})
 }
