@@ -70,15 +70,24 @@ func outgoingMediaContext(parent context.Context, timeout time.Duration) (contex
 	}, nil
 }
 
+func ffprobeArgs(path string) []string {
+	return []string{
+		"-v", "error",
+		"-protocol_whitelist", "file",
+		"-format_whitelist", transcodeDemuxers,
+		"-show_entries", "format=format_name,duration:stream=codec_type,codec_name,width,height",
+		"-of", "json",
+		path,
+	}
+}
+
 func ffprobeMedia(ctx context.Context, path string) (mediaProbe, error) {
 	ctx, cancel, err := outgoingMediaContext(ctx, 20*time.Second)
 	if err != nil {
 		return mediaProbe{}, err
 	}
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file",
-		"-show_entries", "format=format_name,duration:stream=codec_type,codec_name,width,height",
-		"-of", "json", path)
+	cmd := exec.CommandContext(ctx, "ffprobe", ffprobeArgs(path)...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	var diagnostics cappedMediaLog
@@ -145,7 +154,18 @@ func roundSeconds(d float64) uint32 {
 		return 0
 	}
 	// Opus/AAC encoders pad a few milliseconds; round instead of ceil.
-	return uint32(math.Max(1, math.Round(d)))
+	rounded := math.Round(d)
+	if rounded >= math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(math.Max(1, rounded))
+}
+
+func nonNegativeUint32(n int) uint32 {
+	if n <= 0 {
+		return 0
+	}
+	return uint32(n)
 }
 
 func ffmpegTranscode(ctx context.Context, src *mediaFile, kind string) (*mediaFile, error) {
@@ -196,6 +216,16 @@ func ffmpegTranscode(ctx context.Context, src *mediaFile, kind string) (*mediaFi
 	return out, nil
 }
 
+func waveformFFmpegArgs(path string) []string {
+	return []string{
+		"-nostdin", "-v", "error",
+		"-protocol_whitelist", "file",
+		"-format_whitelist", transcodeDemuxers,
+		"-i", path,
+		"-t", "600", "-ac", "1", "-ar", "4000", "-f", "s16le", "-",
+	}
+}
+
 // ffmpegWaveform returns 64 amplitude samples (0-100), the format WhatsApp
 // clients use to draw a voice note.
 func ffmpegWaveform(ctx context.Context, path string) ([]byte, error) {
@@ -204,8 +234,7 @@ func ffmpegWaveform(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
-		"-i", path, "-t", "600", "-ac", "1", "-ar", "4000", "-f", "s16le", "-")
+	cmd := exec.CommandContext(ctx, "ffmpeg", waveformFFmpegArgs(path)...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -214,6 +243,7 @@ func ffmpegWaveform(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	pcm, readErr := io.ReadAll(io.LimitReader(stdout, 4000*2*600))
+	_, _ = io.Copy(io.Discard, stdout)
 	waitErr := cmd.Wait()
 	if readErr != nil {
 		return nil, readErr
@@ -310,7 +340,7 @@ func prepareOutgoingVideo(ctx context.Context, media *mediaFile, convert bool) (
 	if err != nil {
 		return preparedVideo{}, nil
 	}
-	result := preparedVideo{Seconds: roundSeconds(probe.Duration), Width: uint32(probe.Width), Height: uint32(probe.Height)}
+	result := preparedVideo{Seconds: roundSeconds(probe.Duration), Width: nonNegativeUint32(probe.Width), Height: nonNegativeUint32(probe.Height)}
 	if !convert || isWhatsAppVideo(probe) {
 		return result, nil
 	}
@@ -323,9 +353,19 @@ func prepareOutgoingVideo(ctx context.Context, media *mediaFile, convert bool) (
 	}
 	result.Media, result.Converted = out, true
 	if p, err := probeOutgoingMedia(ctx, out.Path); err == nil {
-		result.Seconds, result.Width, result.Height = roundSeconds(p.Duration), uint32(p.Width), uint32(p.Height)
+		result.Seconds, result.Width, result.Height = roundSeconds(p.Duration), nonNegativeUint32(p.Width), nonNegativeUint32(p.Height)
 	}
 	return result, nil
+}
+
+func videoThumbnailFFmpegArgs(path string) []string {
+	return []string{
+		"-nostdin", "-v", "error",
+		"-protocol_whitelist", "file",
+		"-format_whitelist", transcodeDemuxers,
+		"-i", path,
+		"-frames:v", "1", "-vf", "thumbnail=25,scale=320:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-",
+	}
 }
 
 // ffmpegVideoThumbnail grabs an early frame so videos sent without a
@@ -336,8 +376,7 @@ func ffmpegVideoThumbnail(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
-		"-i", path, "-frames:v", "1", "-vf", "thumbnail=25,scale=320:-2", "-f", "image2pipe", "-c:v", "mjpeg", "-")
+	cmd := exec.CommandContext(ctx, "ffmpeg", videoThumbnailFFmpegArgs(path)...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
