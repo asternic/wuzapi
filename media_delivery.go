@@ -152,9 +152,9 @@ func deliverMediaHook(ctx context.Context, target, userID string, key []byte, ev
 func sendMediaEvent(mycli *MyClient, postmap map[string]interface{}, userURL string) {
 	instance := ""
 	var key []byte
-	if info, ok := userinfocache.Get(mycli.token); ok {
-		instance = info.(Values).Get("Name")
-		key, _ = base64.StdEncoding.DecodeString(info.(Values).Get("HmacKeyEncrypted"))
+	if info, ok := mycli.currentUserInfo(); ok {
+		instance = info.Get("Name")
+		key, _ = base64.StdEncoding.DecodeString(info.Get("HmacKeyEncrypted"))
 	}
 	event, err := prepareMediaJSON(postmap)
 	if err != nil {

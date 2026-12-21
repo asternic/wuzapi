@@ -6223,6 +6223,9 @@ func (s *server) EditUser() http.HandlerFunc {
 
 		if user.Token != "" {
 			invalidateCachedUserInfo(userID)
+			if liveClient := clientManager.GetMyClient(userID); liveClient != nil {
+				liveClient.setToken(user.Token)
+			}
 		} else {
 			var currentToken string
 			if err := s.db.Get(&currentToken, "SELECT token FROM users WHERE id = $1", userID); err != nil {
@@ -7078,12 +7081,9 @@ func (s *server) GetHistory() http.HandlerFunc {
 		log.Info().Str("userId", txtid).Str("historyStr", historyStr).Int("historyLimit", historyLimit).Msg("GetHistory debug info")
 
 		if historyLimit == 0 {
-			// Before returning error, try refreshing the cache in case the DB was updated
+			// Refresh from database in case history was enabled out-of-band,
+			// without evicting the live session's webhook/HMAC cache entry.
 			token := r.Context().Value("userinfo").(Values).Get("Token")
-			log.Info().Str("userId", txtid).Msg("History is 0, invalidating cache and trying fresh DB lookup")
-			deleteCachedUserInfo(token)
-
-			// Re-fetch from database
 			var newHistoryValue sql.NullInt64
 			err := s.db.QueryRow("SELECT COALESCE(history, 0) FROM users WHERE id = $1", txtid).Scan(&newHistoryValue)
 			if err != nil {
@@ -7092,8 +7092,8 @@ func (s *server) GetHistory() http.HandlerFunc {
 				newHistoryLimit := int(newHistoryValue.Int64)
 				log.Info().Str("userId", txtid).Int("newHistoryLimit", newHistoryLimit).Msg("Fresh DB lookup result")
 				if newHistoryLimit > 0 {
-					// Update the context for this request
 					historyLimit = newHistoryLimit
+					updateCachedUserInfo(token, map[string]string{"History": strconv.Itoa(newHistoryLimit)})
 					log.Info().Str("userId", txtid).Int("historyLimit", historyLimit).Msg("Using fresh history value from DB")
 				}
 			}
