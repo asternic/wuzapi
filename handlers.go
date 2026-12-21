@@ -5869,7 +5869,18 @@ func (s *server) AddUser() http.HandlerFunc {
 		}
 		webhookUseProxy := resolveWebhookUseProxy(user.ProxyConfig.WebhookUseProxy)
 		if user.S3Config == nil {
-			user.S3Config = &S3Config{}
+			user.S3Config = &S3Config{
+				PathStyle:     true,
+				MediaDelivery: "base64",
+				RetentionDays: 30,
+			}
+		} else {
+			if user.S3Config.MediaDelivery == "" {
+				user.S3Config.MediaDelivery = "base64"
+			}
+			if user.S3Config.RetentionDays == 0 {
+				user.S3Config.RetentionDays = 30
+			}
 		}
 		if user.Webhook == "" {
 			user.Webhook = ""
@@ -6890,15 +6901,15 @@ func (s *server) GetS3Config() http.HandlerFunc {
 
 		err := s.db.Get(&config, `
 			SELECT 
-				s3_enabled as enabled,
-				s3_endpoint as endpoint,
-				s3_region as region,
-				s3_bucket as bucket,
-				s3_access_key as access_key,
-				s3_path_style as path_style,
-				s3_public_url as public_url,
-				media_delivery,
-				s3_retention_days as retention_days
+				COALESCE(s3_enabled, false) as enabled,
+				COALESCE(s3_endpoint, '') as endpoint,
+				COALESCE(s3_region, '') as region,
+				COALESCE(s3_bucket, '') as bucket,
+				COALESCE(s3_access_key, '') as access_key,
+				COALESCE(s3_path_style, false) as path_style,
+				COALESCE(s3_public_url, '') as public_url,
+				COALESCE(NULLIF(media_delivery, ''), 'base64') as media_delivery,
+				COALESCE(s3_retention_days, 30) as retention_days
 			FROM users WHERE id = $1`, txtid)
 
 		if err != nil {
@@ -6941,15 +6952,15 @@ func (s *server) TestS3Connection() http.HandlerFunc {
 
 		err := s.db.Get(&config, `
 			SELECT 
-				s3_enabled as enabled,
-				s3_endpoint as endpoint,
-				s3_region as region,
-				s3_bucket as bucket,
-				s3_access_key as access_key,
-				s3_secret_key as secret_key,
-				s3_path_style as path_style,
-				s3_public_url as public_url,
-				s3_retention_days as retention_days
+				COALESCE(s3_enabled, false) as enabled,
+				COALESCE(s3_endpoint, '') as endpoint,
+				COALESCE(s3_region, '') as region,
+				COALESCE(s3_bucket, '') as bucket,
+				COALESCE(s3_access_key, '') as access_key,
+				COALESCE(s3_secret_key, '') as secret_key,
+				COALESCE(s3_path_style, false) as path_style,
+				COALESCE(s3_public_url, '') as public_url,
+				COALESCE(s3_retention_days, 30) as retention_days
 			FROM users WHERE id = $1`, txtid)
 
 		if err != nil {
