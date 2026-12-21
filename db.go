@@ -243,6 +243,7 @@ func (s *server) shouldTrimMessageHistory(userID, chatJID string) bool {
 
 func (s *server) trimMessageHistory(tx *sqlx.Tx, userID, chatJID string, limit int) error {
 	var queryHistory, querySecrets string
+	var secretArgs []interface{}
 
 	if s.db.DriverName() == "postgres" {
 		queryHistory = `
@@ -250,36 +251,46 @@ func (s *server) trimMessageHistory(tx *sqlx.Tx, userID, chatJID string, limit i
             WHERE id IN (
                 SELECT id FROM message_history
                 WHERE user_id = $1 AND chat_jid = $2
-                ORDER BY timestamp DESC
+                ORDER BY timestamp DESC, id DESC
                 OFFSET $3
             )`
 
 		querySecrets = `
             DELETE FROM whatsmeow_message_secrets
-            WHERE message_id IN (
+            WHERE our_jid IN (
+                SELECT device_jid FROM users
+                WHERE id = $1 AND COALESCE(device_jid, '') <> ''
+            )
+            AND message_id IN (
                 SELECT message_id FROM message_history
                 WHERE user_id = $1 AND chat_jid = $2
-                ORDER BY timestamp DESC
+                ORDER BY timestamp DESC, id DESC
                 OFFSET $3
             )`
+		secretArgs = []interface{}{userID, chatJID, limit}
 	} else { // sqlite
 		queryHistory = `
             DELETE FROM message_history
             WHERE id IN (
                 SELECT id FROM message_history
                 WHERE user_id = ? AND chat_jid = ?
-                ORDER BY timestamp DESC
+                ORDER BY timestamp DESC, id DESC
                 LIMIT -1 OFFSET ?
             )`
 
 		querySecrets = `
             DELETE FROM whatsmeow_message_secrets
-            WHERE message_id IN (
+            WHERE our_jid IN (
+                SELECT device_jid FROM users
+                WHERE id = ? AND COALESCE(device_jid, '') <> ''
+            )
+            AND message_id IN (
                 SELECT message_id FROM message_history
                 WHERE user_id = ? AND chat_jid = ?
-                ORDER BY timestamp DESC
+                ORDER BY timestamp DESC, id DESC
                 LIMIT -1 OFFSET ?
             )`
+		secretArgs = []interface{}{userID, userID, chatJID, limit}
 	}
 
 	if s.db.DriverName() != "postgres" {
@@ -295,7 +306,7 @@ func (s *server) trimMessageHistory(tx *sqlx.Tx, userID, chatJID string, limit i
 		if _, err := tx.Exec("SAVEPOINT trim_message_secrets"); err != nil {
 			log.Warn().Err(err).Msg("Failed to create message secrets savepoint")
 		} else {
-			if _, err := tx.Exec(querySecrets, userID, chatJID, limit); err != nil {
+			if _, err := tx.Exec(querySecrets, secretArgs...); err != nil {
 				log.Warn().Err(err).Msg("Failed to trim message secrets")
 				if _, rollbackErr := tx.Exec("ROLLBACK TO SAVEPOINT trim_message_secrets"); rollbackErr != nil {
 					return fmt.Errorf("failed to roll back message secrets trim: %w", rollbackErr)
