@@ -113,7 +113,7 @@ func initializeSQLite(config DatabaseConfig) (*sqlx.DB, error) {
 	if err := migrateSQLiteUsers(dbPath, filepath.Join(config.Path, "users.db")); err != nil {
 		return nil, fmt.Errorf("failed to migrate users.db: %w", err)
 	}
-	db, err := sqlx.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)")
+	db, err := sqlx.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 	}

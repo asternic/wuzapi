@@ -602,14 +602,88 @@ func main() {
 	// Start background cleanup of stale passkey pairing states (needed for both modes)
 	startPasskeyCleanup()
 
+	var runErr error
 	if serverMode == Stdio {
-		startStdioMode(s)
+		runErr = startStdioMode(s)
 	} else {
-		startHTTPMode(s)
+		runErr = startHTTPMode(s)
+	}
+	if runErr != nil {
+		if err := db.Close(); err != nil {
+			log.Error().Err(err).Msg("Failed to close database connection")
+		}
+		os.Exit(1)
 	}
 }
 
-func startHTTPMode(s *server) {
+func shutdownActiveSessions(timeout time.Duration) {
+	killchannelMu.Lock()
+	userIDs := make([]string, 0, len(killchannel))
+	for userID := range killchannel {
+		userIDs = append(userIDs, userID)
+	}
+	killchannelMu.Unlock()
+
+	for _, userID := range userIDs {
+		signalKill(userID)
+	}
+	if len(userIDs) == 0 {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		killchannelMu.Lock()
+		remaining := len(killchannel)
+		killchannelMu.Unlock()
+		if remaining == 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	killchannelMu.Lock()
+	remaining := len(killchannel)
+	killchannelMu.Unlock()
+	if remaining > 0 {
+		log.Warn().Int("remaining_sessions", remaining).Msg("Timed out waiting for active sessions to stop")
+	}
+}
+
+func closeRabbitOnShutdown() {
+	rabbitMu.Lock()
+	conn := rabbitConn
+	ch := rabbitChannel
+	rabbitConn = nil
+	rabbitChannel = nil
+	rabbitEnabled = false
+	rabbitMu.Unlock()
+	if ch != nil {
+		_ = ch.Close()
+	}
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
+func shutdownRuntimeResources() {
+	stopStartupConnect()
+	shutdownActiveSessions(5 * time.Second)
+	if store, err := getMediaStore(); err == nil {
+		store.cancel()
+	}
+	mediaCtx, mediaCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer mediaCancel()
+	if err := shutdownMedia(mediaCtx); err != nil {
+		log.Error().Err(err).Msg("Media shutdown did not finish")
+	}
+	closeRabbitOnShutdown()
+	if container != nil {
+		if err := container.Close(); err != nil {
+			log.Error().Err(err).Msg("Failed to close sqlstore container")
+		}
+	}
+}
+
+func startHTTPMode(s *server) error {
 	srv := &http.Server{
 		Addr:              *address + ":" + *port,
 		Handler:           s.router,
@@ -621,74 +695,62 @@ func startHTTPMode(s *server) {
 
 	done := make(chan os.Signal, 1)
 	signal.Notify(done, os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(done)
 
-	var once sync.Once
-
-	// Wait for signals in a separate goroutine
-	go func() {
-		for {
-			<-done
-			once.Do(func() {
-				log.Warn().Msg("Stopping server...")
-				stopStartupConnect()
-				if store, err := getMediaStore(); err == nil {
-					store.cancel()
-				}
-
-				// Graceful shutdown logic
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-
-				if err := srv.Shutdown(ctx); err != nil {
-					log.Error().Err(err).Msg("Failed to stop server")
-					os.Exit(1)
-				}
-
-				if err := shutdownMedia(ctx); err != nil {
-					log.Error().Err(err).Msg("Media shutdown did not finish")
-				}
-				log.Info().Msg("Server Exited Properly")
-				os.Exit(0)
-			})
-		}
-	}()
-
+	srvErrCh := make(chan error, 1)
 	go func() {
 		if *sslcert != "" {
-
-			if *sslcert != "" && *sslprivkey != "" {
+			if *sslprivkey != "" {
 				if _, err := os.Stat(*sslcert); os.IsNotExist(err) {
-					log.Fatal().Err(err).Msg("SSL certificate file does not exist")
+					srvErrCh <- fmt.Errorf("SSL certificate file does not exist: %w", err)
+					return
 				}
 				if _, err := os.Stat(*sslprivkey); os.IsNotExist(err) {
-					log.Fatal().Err(err).Msg("SSL private key file does not exist")
+					srvErrCh <- fmt.Errorf("SSL private key file does not exist: %w", err)
+					return
 				}
 			}
 			if err := srv.ListenAndServeTLS(*sslcert, *sslprivkey); err != nil && err != http.ErrServerClosed {
-				log.Fatal().Err(err).Msg("HTTPS server failed to start")
+				srvErrCh <- fmt.Errorf("HTTPS server failed to start: %w", err)
+				return
 			}
 		} else {
 			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				log.Fatal().Err(err).Msg("HTTP server failed to start")
+				srvErrCh <- fmt.Errorf("HTTP server failed to start: %w", err)
+				return
 			}
 		}
 	}()
 	log.Info().Str("address", *address).Str("port", *port).Msg("Server started. Waiting for connections...")
 
-	select {}
+	select {
+	case err := <-srvErrCh:
+		log.Error().Err(err).Msg("HTTP listener error")
+		shutdownRuntimeResources()
+		return err
+	case <-done:
+		log.Warn().Msg("Stopping server...")
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer httpCancel()
+		if err := srv.Shutdown(httpCtx); err != nil {
+			log.Error().Err(err).Msg("Failed to stop server")
+			shutdownRuntimeResources()
+			return err
+		}
+		shutdownRuntimeResources()
+		log.Info().Msg("Server Exited Properly")
+		return nil
+	}
 }
 
-func startStdioMode(s *server) {
+func startStdioMode(s *server) error {
 	stdioServer := NewStdioServer(s)
 	err := stdioServer.Start()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if shutdownErr := shutdownMedia(ctx); shutdownErr != nil {
-		log.Error().Err(shutdownErr).Msg("Media shutdown did not finish")
-	}
+	shutdownRuntimeResources()
 	if err != nil {
 		log.Error().Err(err).Msg("Stdio server error")
-		os.Exit(1)
+		return err
 	}
 	log.Info().Msg("Stdio server exited properly")
+	return nil
 }

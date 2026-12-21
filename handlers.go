@@ -330,7 +330,7 @@ func (s *server) Disconnect() http.HandlerFunc {
 			return
 		}
 		if running || waiting || (client != nil && client.IsConnected()) {
-			clientManager.stopSocketRecovery(txtid, false)
+			clientManager.stopSocketRecovery(txtid, true)
 			//if clientManager.GetWhatsmeowClient(txtid).IsLoggedIn() == true {
 			log.Info().Str("jid", jid).Msg("Disconnection successfull")
 			// Preserve event subscriptions by default; pass ?clear=true to also
@@ -653,13 +653,13 @@ func (s *server) Logout() http.HandlerFunc {
 		jid := r.Context().Value("userinfo").(Values).Get("Jid")
 
 		client := clientManager.GetWhatsmeowClient(txtid)
-		clientManager.stopSocketRecovery(txtid, false)
 		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		} else {
 			if client.IsLoggedIn() == true &&
 				client.IsConnected() == true {
+				clientManager.stopSocketRecovery(txtid, false)
 				err := client.Logout(context.Background())
 				if err != nil {
 					log.Error().Str("jid", jid).Msg("Could not perform logout")
