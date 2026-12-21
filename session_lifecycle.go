@@ -109,6 +109,7 @@ func (s *server) prepareClientStart(userID string, usePool bool) (chan bool, str
 	}
 	kill := make(chan bool, 1)
 	setKillChannel(userID, kill)
+	startupPending.take(userID)
 	return kill, proxyURL, nil
 }
 
