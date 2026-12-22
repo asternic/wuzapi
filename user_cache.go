@@ -113,9 +113,9 @@ func (s *server) cachedUserInfo(ctx context.Context, token string) (Values, bool
 		var id, name, webhook, jid, events, proxy, qrCode, s3Enabled, mediaDelivery string
 		var history int
 		var hmacKey []byte
-		err := s.db.QueryRowContext(ctx, `SELECT id,name,webhook,jid,events,proxy_url,qrcode,
+		err := s.db.QueryRowContext(ctx, `SELECT id,name,webhook,jid,events,COALESCE(proxy_url,''),qrcode,
 		COALESCE(history,0),hmac_key,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END,
-		COALESCE(media_delivery,'base64') FROM users WHERE token=$1 LIMIT 1`, token).
+		COALESCE(NULLIF(media_delivery,''),'base64') FROM users WHERE token=$1 LIMIT 1`, token).
 			Scan(&id, &name, &webhook, &jid, &events, &proxy, &qrCode, &history, &hmacKey, &s3Enabled, &mediaDelivery)
 		if err == sql.ErrNoRows {
 			return Values{}, false, nil

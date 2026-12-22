@@ -108,6 +108,7 @@ func TestHistorySpecialPersistence(t *testing.T) {
 		device.ID = &owner
 		device.Contacts = sqlstore.NewSQLStore(container, owner)
 		client := &MyClient{WAClient: whatsmeow.NewClient(device, nil), userID: user, token: token, db: db, s: &server{db: db}}
+		client.initHistorySource(device)
 		userinfocache.Set(token, Values{m: map[string]string{"Id": user, "Token": token, "History": "100", "S3Enabled": "false"}}, cache.DefaultExpiration)
 		t.Cleanup(func() { userinfocache.Delete(token); lastMessageCache.Delete(user) })
 		chat := types.NewJID("200", types.DefaultUserServer)
