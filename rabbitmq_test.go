@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -9,6 +11,12 @@ import (
 
 	"github.com/rabbitmq/amqp091-go"
 )
+
+func setRabbitConnection(conn rabbitConnLike, channel *amqp091.Channel, enabled bool) {
+	rabbitMu.Lock()
+	defer rabbitMu.Unlock()
+	rabbitConn, rabbitChannel, rabbitEnabled = conn, channel, enabled
+}
 
 // restoreRabbitState snapshots the package-level RabbitMQ state and restores it
 // when the test ends, so these tests do not leak into any other test.
@@ -100,6 +108,7 @@ type fakeRabbitCloseable struct {
 
 func (f *fakeRabbitCloseable) NotifyClose(ch chan *amqp091.Error) chan *amqp091.Error { return ch }
 func (f *fakeRabbitCloseable) IsClosed() bool                                         { return f.closed.Load() }
+func (f *fakeRabbitCloseable) CloseDeadline(time.Time) error                          { return f.Close() }
 func (f *fakeRabbitCloseable) Close() error {
 	f.closed.Store(true)
 	return nil
@@ -262,5 +271,152 @@ func TestRabbitWatcherHandlesAlreadyClosedConnection(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("watcher did not exit after stop")
+	}
+}
+
+func TestRabbitStartupFailureKeepsWatcher(t *testing.T) {
+	t.Setenv("RABBITMQ_URL", "invalid://localhost")
+	t.Cleanup(CloseRabbitMQ)
+	InitRabbitMQ()
+	rabbitMu.Lock()
+	owner := rabbitStopCh
+	rabbitMu.Unlock()
+	if owner == nil || rabbitIsEnabled() {
+		t.Fatal("startup failure must leave a pending watcher and disable publishing")
+	}
+	CloseRabbitMQ()
+	select {
+	case <-owner:
+	default:
+		t.Fatal("startup retry was not stopped")
+	}
+}
+
+func TestRabbitWatcherRetriesFromColdStart(t *testing.T) {
+	stop := make(chan struct{})
+	defer close(stop)
+	attempts := 0
+	recovered := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runRabbitWatcher(stop, nil, func() (*rabbitSession, error) {
+			attempts++
+			if attempts <= 12 {
+				return nil, errors.New("offline")
+			}
+			close(recovered)
+			return &rabbitSession{conn: &fakeRabbitCloseable{}, channel: &fakeRabbitCloseable{}}, nil
+		}, nil, time.Millisecond, 2*time.Millisecond)
+	}()
+	select {
+	case <-recovered:
+	case <-done:
+		t.Fatal("watcher abandoned startup")
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher failed to recover")
+	}
+}
+
+func TestRabbitStoppedWatcherCannotDisableReplacement(t *testing.T) {
+	old, next := make(chan struct{}), make(chan struct{})
+	replaceRabbitOwner(old, "old")
+	replaceRabbitOwner(next, "new")
+	t.Cleanup(CloseRabbitMQ)
+	replacement := &fakeRabbitCloseable{}
+	if !installRabbitConnection(next, replacement, &amqp091.Channel{}) {
+		t.Fatal("replacement rejected")
+	}
+	stale := &fakeRabbitCloseable{}
+	stale.closed.Store(true)
+	runRabbitWatcher(old, &rabbitSession{conn: stale, channel: &fakeRabbitCloseable{}}, nil, func() { t.Fatal("stopped watcher called onDown") }, time.Second, time.Second)
+	// Simulate retirement between the stop check and the state update.
+	if installRabbitConnection(old, nil, nil) || installRabbitConnection(old, stale, &amqp091.Channel{}) || !rabbitIsEnabled() {
+		t.Fatal("obsolete watcher modified current state")
+	}
+	CloseRabbitMQ()
+	if !replacement.IsClosed() {
+		t.Fatal("lost the replacement connection")
+	}
+}
+
+type stalledRabbitConnection struct {
+	fakeRabbitCloseable
+	deadline chan time.Time
+	release  chan struct{}
+}
+
+func (c *stalledRabbitConnection) CloseDeadline(deadline time.Time) error {
+	c.deadline <- deadline
+	<-c.release
+	return c.Close()
+}
+
+func TestRabbitShutdownBoundedDuringPublish(t *testing.T) {
+	owner := make(chan struct{})
+	replaceRabbitOwner(owner, "test")
+	c := &stalledRabbitConnection{deadline: make(chan time.Time, 1), release: make(chan struct{})}
+	defer close(c.release)
+	installRabbitConnection(owner, c, &amqp091.Channel{})
+	rabbitPublishMu.Lock()
+	defer rabbitPublishMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	done := make(chan struct{})
+	go func() { defer close(done); shutdownRabbitMQ(ctx) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown blocked on publish or broker")
+	}
+	select {
+	case got := <-c.deadline:
+		if got.After(deadline) {
+			t.Fatal("close exceeded shutdown budget")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("connection close not attempted")
+	}
+	if rabbitIsEnabled() {
+		t.Fatal("publishing still enabled")
+	}
+}
+
+func TestRabbitShutdownServerModes(t *testing.T) {
+	if _, err := getMediaStore(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		srv  *http.Server
+	}{{"HTTP", &http.Server{}}, {"stdio", nil}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := newMediaStore(t.TempDir(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			previous := defaultMediaStore
+			defaultMediaStore = store
+			defer func() { defaultMediaStore = previous }()
+			owner := make(chan struct{})
+			replaceRabbitOwner(owner, "test")
+			conn := &fakeRabbitCloseable{}
+			installRabbitConnection(owner, conn, &amqp091.Channel{})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := shutdownServer(ctx, tc.srv); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-owner:
+			default:
+				t.Fatal("watcher left running")
+			}
+			if !conn.IsClosed() || rabbitIsEnabled() {
+				t.Fatal("RabbitMQ not shut down")
+			}
+			CloseRabbitMQ()
+		})
 	}
 }

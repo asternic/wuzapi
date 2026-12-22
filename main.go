@@ -639,13 +639,9 @@ func startHTTPMode(s *server) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 
-				if err := srv.Shutdown(ctx); err != nil {
+				if err := shutdownServer(ctx, srv); err != nil {
 					log.Error().Err(err).Msg("Failed to stop server")
 					os.Exit(1)
-				}
-
-				if err := shutdownMedia(ctx); err != nil {
-					log.Error().Err(err).Msg("Media shutdown did not finish")
 				}
 				log.Info().Msg("Server Exited Properly")
 				os.Exit(0)
@@ -678,14 +674,26 @@ func startHTTPMode(s *server) {
 	select {}
 }
 
+// Both modes drain media publishers before closing RabbitMQ. Share the
+// shutdown budget even when HTTP shutdown fails or media times out.
+func shutdownServer(ctx context.Context, srv *http.Server) error {
+	var err error
+	if srv != nil {
+		err = srv.Shutdown(ctx)
+	}
+	if mediaErr := shutdownMedia(ctx); mediaErr != nil {
+		log.Error().Err(mediaErr).Msg("Media shutdown did not finish")
+	}
+	shutdownRabbitMQ(ctx)
+	return err
+}
+
 func startStdioMode(s *server) {
 	stdioServer := NewStdioServer(s)
 	err := stdioServer.Start()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if shutdownErr := shutdownMedia(ctx); shutdownErr != nil {
-		log.Error().Err(shutdownErr).Msg("Media shutdown did not finish")
-	}
+	_ = shutdownServer(ctx, nil)
 	if err != nil {
 		log.Error().Err(err).Msg("Stdio server error")
 		os.Exit(1)
