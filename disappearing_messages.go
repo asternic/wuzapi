@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"os"
 	"time"
 
@@ -49,8 +50,10 @@ func ownAccountJID(client any) string {
 	case accountOwner:
 		return c.ownAccountJID()
 	case *whatsmeow.Client:
-		if c != nil && c.Store != nil && c.Store.ID != nil {
-			return c.Store.ID.ToNonAD().String()
+		if c != nil && c.Store != nil {
+			if id := c.Store.GetJID(); !id.IsEmpty() {
+				return id.ToNonAD().String()
+			}
 		}
 	}
 	return ""
@@ -151,11 +154,13 @@ func (s *disappearingStore) lookup(userID, account string, chat types.JID, alias
 // sharing one database. The row is written only while the user still exists:
 // background history learning can finish after the user was deleted.
 func (s *disappearingStore) learn(userID, account, chat string, expiration uint32, setAt int64) bool {
-	if userID == "" || account == "" || chat == "" || setAt <= 0 {
+	if userID == "" || account == "" || chat == "" || setAt <= 0 || expiration > math.MaxInt32 {
 		return false
 	}
 	res, err := s.db.Exec(s.db.Rebind(`INSERT INTO disappearing_chats (user_id, account_jid, chat_jid, expiration, setting_timestamp)
-SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND jid = ?)
+SELECT u.id, u.jid, CAST(? AS TEXT), CAST(? AS INTEGER), CAST(? AS BIGINT)
+FROM users u
+WHERE u.id = ? AND u.jid = ?
 ON CONFLICT (user_id, account_jid, chat_jid) DO UPDATE SET
     expiration = excluded.expiration,
     setting_timestamp = excluded.setting_timestamp,
@@ -163,7 +168,7 @@ ON CONFLICT (user_id, account_jid, chat_jid) DO UPDATE SET
 WHERE excluded.setting_timestamp > disappearing_chats.setting_timestamp
    OR (excluded.setting_timestamp = disappearing_chats.setting_timestamp
        AND excluded.expiration = 0 AND disappearing_chats.expiration <> 0)`),
-		userID, account, chat, int64(expiration), setAt, userID, account)
+		chat, int64(expiration), setAt, userID, account)
 	if err != nil {
 		log.Warn().Err(err).Msg("disappearing: could not store a chat timer")
 		return false

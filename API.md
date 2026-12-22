@@ -124,10 +124,10 @@ You can create a user with optional proxy and S3 storage configuration. All fiel
   - `bucket` (string): S3 bucket name.
   - `accessKey` (string): S3 access key.
   - `secretKey` (string): S3 secret key.
-  - `pathStyle` (boolean): Use path style addressing.
+  - `pathStyle` (boolean): Use path style addressing. Defaults to `true`.
   - `publicURL` (string): Public URL for accessing files.
-  - `mediaDelivery` (string): Media delivery type (`base64`, `s3`, or `both`).
-  - `retentionDays` (integer): Number of days to retain files.
+  - `mediaDelivery` (string): Media delivery type (`base64`, `s3`, or `both`). An omitted or empty value defaults to `base64`.
+  - `retentionDays` (integer): Defaults to 30 days. Set to `0` for no expiration.
 
 If you omit `proxyConfig` or `s3Config`, the user will be created without proxy or S3 integration, maintaining full backward compatibility.
 
@@ -1288,7 +1288,7 @@ an `Id` does not provide idempotency and does not replace an existing history ro
 
 Sends an Audio message, base64 encoded in embedded format or as an HTTP URL.
 
-When FFmpeg is installed (it is in the Docker image), audio WhatsApp would not play is converted automatically: voice notes (`ptt`, the default) become Ogg/Opus, so browser recordings (WebM from Chrome/Firefox, MP4/AAC from Safari) work as voice notes; regular audio files that are not Ogg/Opus, MP3, AAC/M4A or AMR are converted too. When `Seconds` or `Waveform` are omitted they are filled from the audio, so voice notes show their duration and waveform. Inputs that are already compatible are sent unchanged. Set `"convert": false` to send the bytes as given. Inputs that cannot be probed keep the previous behavior; inputs without an audio stream return 422.
+When FFmpeg is installed (it is in the Docker image), audio WhatsApp would not play is converted automatically: voice notes (`ptt`, the default) become Ogg/Opus, so browser recordings (WebM from Chrome/Firefox, MP4/AAC from Safari) work as voice notes; regular audio files that are not Ogg/Opus, MP3, AAC/M4A or AMR are converted too. When `Seconds` or `Waveform` are omitted they are filled from the audio, so voice notes show their duration and waveform. Inputs that are already compatible are sent unchanged. Set `"convert": false` to send the bytes as given. With automatic conversion enabled, formats explicitly rejected by the FFprobe allowlist and inputs without an audio stream return HTTP 422. Other probe failures keep the previous behavior.
 
 Endpoint: _/chat/send/audio_
 
@@ -1335,7 +1335,7 @@ curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"
 
 Sends a Video message, base64 encoded in embedded format or as an HTTP URL. You can optionally specify a text Caption and a JpegThumbnail.
 
-When FFmpeg is installed, videos that are not MP4 with H.264 video (and AAC audio, if any) — for example WebM recorded by browsers, MOV or HEVC from phones — are converted to MP4 H.264/AAC (max 1280 px wide). Duration, width and height are filled in, and a thumbnail is generated when JpegThumbnail is omitted. Set `"convert": false` to send the bytes as given.
+When FFmpeg is installed, videos that are not MP4 with H.264 video (and AAC audio, if any) — for example WebM recorded by browsers, MOV or HEVC from phones — are converted to MP4 H.264/AAC (max 1280 px wide). Duration, width and height are filled in, and a thumbnail is generated when JpegThumbnail is omitted. Set `"convert": false` to send the bytes as given. With automatic conversion enabled, formats explicitly rejected by the FFprobe allowlist return HTTP 422.
 
 Endpoint: _/chat/send/video_
 
