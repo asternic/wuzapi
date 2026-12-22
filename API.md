@@ -195,6 +195,22 @@ The simple and full deletion methods remain `admin.users.delete` and `admin.user
 
 ---
 
+## Set Proxy
+
+*POST /session/proxy*
+
+Disconnect the session before changing proxy settings. To configure a new proxy, send `enable: true` and a full HTTP or SOCKS5 `proxy_url`. To disable it and release the pool slot, send `{"enable":false}`.
+
+To change only webhook routing, keep the URL out of the request.
+
+```json
+{"enable":true,"webhook_use_proxy":false}
+```
+
+This keeps the configured URL, credentials and pool assignment. An omitted or empty URL requires an existing proxy. Omitting `webhook_use_proxy` preserves its current setting.
+
+`GET /session/status` and `POST /session/proxy` mask passwords as `xxxxx`. This marker is reserved. A masked URL matching the current proxy keeps the existing settings. A stale masked URL returns HTTP 400.
+
 ## Proxy Pool
 
 The proxy pool lets an admin register proxies that are handed out automatically to sessions that have no proxy of their own. Each proxy carries at most `max_devices` sessions.
