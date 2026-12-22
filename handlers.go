@@ -3115,9 +3115,9 @@ func (s *server) DeleteMessage() http.HandlerFunc {
 			return
 		}
 
-		recipient, ok := parseJID(t.Phone)
-		if !ok {
-			s.Respond(w, r, http.StatusBadRequest, errors.New("could not parse Phone"))
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, nil, nil)
+		if err != nil {
+			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
 
@@ -4173,7 +4173,8 @@ func (s *server) React() http.HandlerFunc {
 
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -4199,9 +4200,9 @@ func (s *server) React() http.HandlerFunc {
 			return
 		}
 
-		recipient, ok := parseJID(t.Phone)
-		if !ok {
-			s.Respond(w, r, http.StatusBadRequest, errors.New("could not parse Group JID"))
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, nil, nil)
+		if err != nil {
+			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
 
@@ -4247,7 +4248,7 @@ func (s *server) React() http.HandlerFunc {
 			},
 		}
 
-		resp, err = sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid), context.Background(), recipient, msg)
+		resp, err = sendMessageWithRecovery(txtid, client, context.Background(), recipient, msg)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("error sending message: %v", err)))
 			return
@@ -7802,17 +7803,31 @@ func (s *server) publishSentMessageEvent(token, userID, txtid string, recipient 
 	if client.Store != nil && client.Store.LIDs != nil {
 		ctx := context.Background()
 
-		// Get sender LID
+		// Get sender alternate JID (LID for PN, PN for LID)
 		if !senderJID.IsEmpty() {
-			if lid, err := client.Store.LIDs.GetLIDForPN(ctx, senderJID); err == nil && !lid.IsEmpty() {
-				senderLID = lid
+			switch senderJID.Server {
+			case types.DefaultUserServer:
+				if lid, err := client.Store.LIDs.GetLIDForPN(ctx, senderJID); err == nil && !lid.IsEmpty() {
+					senderLID = lid
+				}
+			case types.HiddenUserServer:
+				if pn, err := client.Store.LIDs.GetPNForLID(ctx, senderJID); err == nil && !pn.IsEmpty() {
+					senderLID = pn
+				}
 			}
 		}
 
-		// Get recipient LID (only for non-group chats)
+		// Get recipient alternate JID (LID for PN, PN for LID) for non-group chats
 		if !isGroup && !recipient.IsEmpty() {
-			if lid, err := client.Store.LIDs.GetLIDForPN(ctx, recipient); err == nil && !lid.IsEmpty() {
-				recipientLID = lid
+			switch recipient.Server {
+			case types.DefaultUserServer:
+				if lid, err := client.Store.LIDs.GetLIDForPN(ctx, recipient); err == nil && !lid.IsEmpty() {
+					recipientLID = lid
+				}
+			case types.HiddenUserServer:
+				if pn, err := client.Store.LIDs.GetPNForLID(ctx, recipient); err == nil && !pn.IsEmpty() {
+					recipientLID = pn
+				}
 			}
 		}
 	}
