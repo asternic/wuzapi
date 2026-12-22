@@ -2017,6 +2017,8 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
+        422:
+          description: Automatic conversion rejected the input format or could not convert the media.
   /chat/send/document:
     post:
       tags:
@@ -2061,6 +2063,8 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
+        422:
+          description: Automatic conversion rejected the input format or could not convert the media.
   /chat/send/sticker:
     post:
       tags:
@@ -3791,7 +3795,8 @@ definitions:
           pathStyle:
             type: boolean
             example: true
-            description: "Enable path style for the user, default is false"
+            default: true
+            description: "Use path-style addressing for new users."
           publicURL:
             type: string
             example: "https://s3.amazonaws.com"
@@ -3799,11 +3804,13 @@ definitions:
           mediaDelivery:
             type: string
             example: "both"
-            description: "Media delivery type for the user, default is both"
+            default: base64
+            description: "An omitted or empty delivery mode defaults to base64 when creating a user."
           retentionDays:
             type: integer
             example: 30
-            description: "Retention days for the user, default is 30"
+            default: 30
+            description: "Retention in days for new users. Set to 0 for no expiration."
       history:
         type: integer
         example: 0

@@ -707,7 +707,7 @@ func ProcessOutgoingMedia(userID string, contactJID string, messageID string, da
 		Enabled       bool   `db:"s3_enabled"`
 		MediaDelivery string `db:"media_delivery"`
 	}
-	err := db.Get(&s3Config, "SELECT s3_enabled, media_delivery FROM users WHERE id = $1", userID)
+	err := db.Get(&s3Config, "SELECT COALESCE(s3_enabled, false) AS s3_enabled, COALESCE(NULLIF(media_delivery, ''), 'base64') AS media_delivery FROM users WHERE id = $1", userID)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to get S3 config")
 		s3Config.Enabled = false

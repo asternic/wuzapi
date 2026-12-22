@@ -11,6 +11,8 @@ package main
 
 import (
 	"context"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/patrickmn/go-cache"
@@ -21,6 +23,97 @@ import (
 type onWhatsAppFunc func(context.Context, []string) ([]types.IsOnWhatsAppResponse, error)
 
 var brNumberCache = cache.New(24*time.Hour, time.Hour)
+
+type brLookupCall struct {
+	done chan struct{}
+	resp []types.IsOnWhatsAppResponse
+	err  error
+}
+
+var (
+	brLookupMu       sync.Mutex
+	brLookupInFlight = make(map[string]*brLookupCall)
+)
+
+func brCanonicalKey(variants []string) string {
+	if len(variants) == 2 && len(variants[1]) > len(variants[0]) {
+		return variants[1]
+	}
+	return variants[0]
+}
+
+func doBrazilianLookup(ctx context.Context, check onWhatsAppFunc, variants []string) ([]types.IsOnWhatsAppResponse, error) {
+	key := brCanonicalKey(variants)
+	brLookupMu.Lock()
+	if call, ok := brLookupInFlight[key]; ok {
+		brLookupMu.Unlock()
+		select {
+		case <-call.done:
+			if call.err == nil {
+				return call.resp, nil
+			}
+			// Leader failed (e.g. another tenant's disconnected session); try with our own client.
+			lookupCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			query := make([]string, len(variants))
+			for i, v := range variants {
+				query[i] = "+" + v
+			}
+			return check(lookupCtx, query)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &brLookupCall{done: make(chan struct{})}
+	brLookupInFlight[key] = call
+	brLookupMu.Unlock()
+
+	go func() {
+		defer func() {
+			brLookupMu.Lock()
+			delete(brLookupInFlight, key)
+			brLookupMu.Unlock()
+			close(call.done)
+		}()
+		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+		defer cancel()
+		query := make([]string, len(variants))
+		for i, v := range variants {
+			query[i] = "+" + v
+		}
+		call.resp, call.err = check(lookupCtx, query)
+	}()
+
+	select {
+	case <-call.done:
+		return call.resp, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func usableBrazilianJID(r types.IsOnWhatsAppResponse) (types.JID, bool) {
+	if !r.IsIn {
+		return types.EmptyJID, false
+	}
+	if r.JID.User != "" && (r.JID.Server == types.DefaultUserServer || r.JID.Server == types.HiddenUserServer) {
+		return r.JID.ToNonAD(), true
+	}
+	if r.PhoneNumber.User != "" && r.PhoneNumber.Server == types.DefaultUserServer {
+		return r.PhoneNumber.ToNonAD(), true
+	}
+	return types.EmptyJID, false
+}
+
+func matchBrazilianVariant(r types.IsOnWhatsAppResponse, variant string) bool {
+	if r.JID.Server == types.DefaultUserServer && r.JID.User != "" {
+		return r.JID.User == variant
+	}
+	if r.PhoneNumber.Server == types.DefaultUserServer && r.PhoneNumber.User != "" {
+		return r.PhoneNumber.User == variant
+	}
+	return strings.TrimPrefix(r.Query, "+") == variant
+}
 
 // brazilianVariants returns the number and its alternate ninth-digit form, or
 // nil when the number is not a Brazilian mobile number.
@@ -54,47 +147,59 @@ func resolveBrazilianNumber(ctx context.Context, check onWhatsAppFunc, recipient
 			return jid
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	query := make([]string, len(variants))
-	for i, v := range variants {
-		query[i] = "+" + v
-	}
-	resp, err := check(ctx, query)
+	resp, err := doBrazilianLookup(ctx, check, variants)
 	if err != nil {
 		log.Warn().Err(err).Msg("Brazilian number check failed; sending to the number as given")
 		return recipient
 	}
-	// WhatsApp answers with the phone-number JID of the form that exists or,
-	// increasingly, only with the account's LID (one answer for both forms).
-	// Prefer the phone form the caller sent, then the other phone form, then the LID.
+	// A single account can serve both forms. With multiple accounts, each
+	// variant must identify exactly one JID, independent of response order.
+	matches := make(map[string]types.JID, len(variants))
 	var found types.JID
-	for _, v := range variants {
-		for _, r := range resp {
-			if r.IsIn && r.JID.Server == types.DefaultUserServer && r.JID.User == v {
-				found = r.JID
-				break
+	multiple := false
+	for _, r := range resp {
+		jid, ok := usableBrazilianJID(r)
+		if !ok {
+			continue
+		}
+		if found.IsEmpty() {
+			found = jid
+		} else if found != jid {
+			multiple = true
+		}
+		for _, v := range variants {
+			if !matchBrazilianVariant(r, v) {
+				continue
 			}
-		}
-		if !found.IsEmpty() {
-			break
-		}
-	}
-	if found.IsEmpty() {
-		for _, r := range resp {
-			if r.IsIn && r.JID.User != "" && (r.JID.Server == types.DefaultUserServer || r.JID.Server == types.HiddenUserServer) {
-				found = r.JID.ToNonAD()
-				break
+			if prev, exists := matches[v]; exists && prev != jid {
+				// Keep conflicts marked even if a later record repeats a match.
+				matches[v] = types.EmptyJID
+			} else {
+				matches[v] = jid
 			}
 		}
 	}
 	if found.IsEmpty() {
 		log.Debug().Str("phone", recipient.User).Msg("Brazilian number not found on WhatsApp in either form; sending as given")
-		brNumberCache.Set(recipient.User, recipient.String(), 30*time.Minute)
+		if len(resp) > 0 {
+			brNumberCache.Set(recipient.User, recipient.String(), 30*time.Minute)
+		}
 		return recipient
 	}
-	for _, v := range variants {
-		brNumberCache.Set(v, found.String(), cache.DefaultExpiration)
+	if multiple {
+		for v, jid := range matches {
+			if !jid.IsEmpty() {
+				brNumberCache.Set(v, jid.String(), cache.DefaultExpiration)
+			}
+		}
+		found = matches[recipient.User]
+		if found.IsEmpty() {
+			return recipient
+		}
+	} else {
+		for _, v := range variants {
+			brNumberCache.Set(v, found.String(), cache.DefaultExpiration)
+		}
 	}
 	if found != recipient {
 		log.Info().Str("given", recipient.User).Str("resolved", found.String()).Msg("Brazilian number resolved")
