@@ -311,7 +311,7 @@ paths:
       tags:
         - Admin
       summary: Delete a user from DB
-      description: Deletes a user by their ID.
+      description: Removes the user, disappearing-chat settings and cached credentials. Preserves message history, files and device credentials.
       security:
         - AdminAuth: []
       parameters:
@@ -329,12 +329,14 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"id":"6b927654cada7635a4586bf8fad260a3"},"details":"User deleted successfully","success":true}
+        404:
+          description: User not found. Related records are unchanged.
   /admin/users/{id}/full:
     delete:
       tags:
         - Admin
       summary: Delete a user from DB and S3, logout and disconnect from whatsapp and clear it up from memory
-      description: Stops the session, attempts remote logout, deletes safely identified credentials, and removes the user, history, memory state and local/S3 files. Ambiguous ownership returns 409 and retains the user and devices. File cleanup is best effort.
+      description: Stops the session, attempts remote logout, deletes safely identified credentials, and removes the user, history, memory state and local/S3 files. Ambiguous ownership returns 409 and retains the user and devices. File cleanup is best effort. If S3 cleanup fails, HTTP 200 includes data.warning.
       security:
         - AdminAuth: []
       parameters:
@@ -367,7 +369,7 @@ paths:
         Explicitly opts into preserving credentials. Stops the session without remote logout,
         removes the user and history atomically, and cleans up memory and local/S3 files.
         Never resolves, deletes or reassigns WhatsApp devices. Devices remain linked to the phone.
-        File cleanup is best effort. Orphaned credentials require separate cleanup.
+        File cleanup is best effort. If S3 cleanup fails, HTTP 200 includes data.warning. Orphaned credentials require separate cleanup.
         A previous failed full deletion is not required. No request body is needed.
         Stdio method admin.users.delete.preserve_devices accepts userId and adminToken.
       security:
@@ -543,6 +545,123 @@ paths:
           description: User has no proxy assigned from the pool
         409:
           description: Session is active or its proxy assignment changed concurrently
+  /newsletter/create:
+    post:
+      tags:
+        - Newsletter
+      summary: Create a WhatsApp channel (newsletter)
+      description: |
+        If creation fails while the client is connected and the request is active,
+        the server may accept channel terms and retry once. The stdio method
+        `newsletter.create` has a 512 KiB limit for the entire JSON request.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - Name
+              properties:
+                Name:
+                  type: string
+                  minLength: 1
+                  example: Product Updates
+                  description: Channel display name.
+                Description:
+                  type: string
+                  example: Official release notes and announcements.
+                  description: Optional channel description.
+                Picture:
+                  type: string
+                  description: Optional base64 or data URL picture with up to 5 MiB (5,242,880 bytes) of decoded image data.
+            example:
+              Name: Product Updates
+              Description: Official release notes and announcements.
+      responses:
+        '200':
+          description: Channel created. Returns channel metadata.
+        '400':
+          description: Missing or blank Name, invalid Picture or oversized image
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
+  /newsletter/info:
+    get:
+      tags:
+        - Newsletter
+      summary: Get channel metadata by JID or invite link
+      description: Returns channel metadata, subscriber count, and viewer role. Provide either `jid` or `code`. Also available in stdio as `newsletter.info`.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - in: query
+          name: jid
+          required: false
+          description: Channel JID (`120363...@newsletter` or numeric ID).
+          schema:
+            type: string
+        - in: query
+          name: code
+          required: false
+          description: Nonempty channel invite code or a full `https://whatsapp.com/channel/<code>` URL containing the key.
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        '200':
+          description: Channel metadata returned
+        '400':
+          description: Missing or invalid jid/code parameter
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
+  /newsletter/markviewed:
+    post:
+      tags:
+        - Newsletter
+      summary: Mark channel posts as viewed
+      description: Increments the view counter for one or more channel posts. Also available in stdio as `newsletter.markviewed`.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - JID
+                - ServerIDs
+              properties:
+                JID:
+                  type: string
+                  example: 120363144038483540@newsletter
+                  description: Bare channel ID or newsletter JID without device or agent segments.
+                ServerIDs:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    type: integer
+                    minimum: 1
+                  example: [42, 43]
+            example:
+              JID: 120363144038483540@newsletter
+              ServerIDs: [42, 43]
+      responses:
+        '200':
+          description: Returns the channel JID and number of posts marked as viewed.
+        '400':
+          description: Invalid or missing JID or ServerIDs
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
   /newsletter/list:
     get:
       tags:
@@ -658,6 +777,339 @@ paths:
         400:
           description: Invalid or missing newsletter JID
         500:
+          description: No active session or WhatsApp rejected the operation
+  /newsletter/messages:
+    get:
+      tags:
+        - Newsletter
+      summary: Fetch channel posts with view and reaction counters
+      description: Lists recent channel posts along with view counts, reactions, and aggregate totals. WhatsApp only returns view counts to channel admins. Also available in stdio as `newsletter.messages`.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - in: query
+          name: jid
+          required: true
+          description: Channel JID (`120363...@newsletter` or numeric ID).
+          schema:
+            type: string
+        - in: query
+          name: count
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 100
+            default: 20
+        - in: query
+          name: before
+          required: false
+          description: Optional pagination cursor (`ServerID` to fetch posts before).
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 1073741824
+      responses:
+        '200':
+          description: Channel messages and totals returned
+        '400':
+          description: Invalid jid, count, or before parameter
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
+  /newsletter/updates:
+    get:
+      tags:
+        - Newsletter
+      summary: Fetch updated view and reaction counters for channel posts
+      description: Returns counter updates for channel posts after the specified `ServerID`. The `after` parameter is required by WhatsApp. Also available in stdio as `newsletter.updates`.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - in: query
+          name: jid
+          required: true
+          description: Channel JID (`120363...@newsletter` or numeric ID).
+          schema:
+            type: string
+        - in: query
+          name: after
+          required: true
+          description: Post `ServerID` returned by `/newsletter/messages`.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1073741824
+        - in: query
+          name: count
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 200
+            default: 50
+      responses:
+        '200':
+          description: Updated counters and totals returned
+        '400':
+          description: Invalid jid, count, or missing after parameter
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
+  /newsletter/subscribe:
+    post:
+      tags:
+        - Newsletter
+      summary: Subscribe to channel live updates
+      description: Subscribes to temporary live view/reaction updates so `NewsletterLiveUpdate` events are delivered. Returns `DurationSeconds`. Also available in stdio as `newsletter.subscribe`.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - JID
+              properties:
+                JID:
+                  type: string
+                  example: 120363144038483540@newsletter
+                  description: Channel JID (`@newsletter` or numeric ID).
+            example:
+              JID: 120363144038483540@newsletter
+      responses:
+        '200':
+          description: Subscribed to live updates
+        '400':
+          description: Invalid or missing JID
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
+  /newsletter/react:
+    post:
+      tags:
+        - Newsletter
+      summary: React to a channel post
+      description: Sends or removes a reaction on a WhatsApp channel post. Pass an empty `Reaction` string to remove a reaction. Also available in stdio as `newsletter.react`.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - JID
+                - ServerID
+              properties:
+                JID:
+                  type: string
+                  example: 120363144038483540@newsletter
+                ServerID:
+                  type: integer
+                  minimum: 1
+                  example: 42
+                Reaction:
+                  type: string
+                  example: "\U0001F44D"
+                  description: Emoji reaction; empty string removes the reaction.
+                MessageID:
+                  type: string
+                  description: Optional custom message ID.
+            example:
+              JID: 120363144038483540@newsletter
+              ServerID: 42
+              Reaction: "\U0001F44D"
+      responses:
+        '200':
+          description: Reaction sent
+        '400':
+          description: Invalid or missing JID or ServerID
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
+  /community/list:
+    get:
+      tags:
+        - Community
+      summary: List joined communities and groups by kind
+      description: Filters joined WhatsApp groups by kind (`community`, `announcement`, `group`, or `all`). Also available in stdio as `community.list`.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - in: query
+          name: type
+          required: false
+          schema:
+            type: string
+            enum: [community, announcement, group, all]
+            default: community
+      responses:
+        '200':
+          description: Filtered groups returned
+        '400':
+          description: Invalid type parameter
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
+  /community/link:
+    post:
+      tags:
+        - Community
+      summary: Link a group to a community
+      description: Links an existing group into a community. Requires community admin privileges. Also available in stdio as `community.link`.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - CommunityJID
+                - GroupJID
+              properties:
+                CommunityJID:
+                  type: string
+                  example: 120363000000000001@g.us
+                GroupJID:
+                  type: string
+                  example: 120363000000000002@g.us
+            example:
+              CommunityJID: 120363000000000001@g.us
+              GroupJID: 120363000000000002@g.us
+      responses:
+        '200':
+          description: Group linked to community
+        '400':
+          description: Invalid or missing CommunityJID or GroupJID
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
+  /community/unlink:
+    post:
+      tags:
+        - Community
+      summary: Unlink a group from a community
+      description: Unlinks a subgroup from a community. Requires community admin privileges. Also available in stdio as `community.unlink`.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - CommunityJID
+                - GroupJID
+              properties:
+                CommunityJID:
+                  type: string
+                  example: 120363000000000001@g.us
+                GroupJID:
+                  type: string
+                  example: 120363000000000002@g.us
+            example:
+              CommunityJID: 120363000000000001@g.us
+              GroupJID: 120363000000000002@g.us
+      responses:
+        '200':
+          description: Group unlinked from community
+        '400':
+          description: Invalid or missing CommunityJID or GroupJID
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
+  /community/subgroups:
+    get:
+      tags:
+        - Community
+      summary: List groups linked to a community
+      description: Returns linked subgroups of a community, including its announcement group (`IsDefaultSubGroup`). Also available in stdio as `community.subgroups`.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - in: query
+          name: communityJID
+          required: true
+          description: Community JID (`120363...@g.us` or numeric ID).
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Linked subgroups returned
+        '400':
+          description: Invalid or missing communityJID
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
+  /community/participants:
+    get:
+      tags:
+        - Community
+      summary: List participants across a community's linked groups
+      description: Returns participants across all groups linked to the community. Also available in stdio as `community.participants`.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - in: query
+          name: communityJID
+          required: true
+          description: Community JID (`120363...@g.us` or numeric ID).
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Community participants returned
+        '400':
+          description: Invalid or missing communityJID
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
+  /group/members/export:
+    get:
+      tags:
+        - Group
+      summary: Export group members as JSON or CSV
+      description: Returns group members including JID, phone number, LID, display name, and admin flags. Pass `format=csv` for CSV output. Also available in stdio as `group.members.export`.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - in: query
+          name: groupJID
+          required: true
+          description: Group JID (`120363...@g.us` or numeric ID).
+          schema:
+            type: string
+        - in: query
+          name: format
+          required: false
+          schema:
+            type: string
+            enum: [json, csv]
+            default: json
+      responses:
+        '200':
+          description: Group member list returned as JSON or CSV
+        '400':
+          description: Invalid or missing groupJID
+        '401':
+          description: Invalid user token
+        '500':
           description: No active session or WhatsApp rejected the operation
   /webhook:
     get:
@@ -1422,7 +1874,7 @@ paths:
       tags:
         - User
       summary: Gets information about users on WhatsApp
-      description: Gets extra information about users on WhatsApp
+      description: Accepts numbers with an optional leading plus sign and explicit user JIDs including LIDs. An invalid entry rejects the entire request before lookup.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1440,6 +1892,8 @@ paths:
             application/json:
               schema:
                 example: { "code": 200, "data": { "Users": { "5491155553935@s.whatsapp.net": { "Devices": [], "PictureID": "", "Status": "", "VerifiedName": null }, "5491155553934@s.whatsapp.net": { "Devices": [ "5491155553934.0:0@s.whatsapp.net", "5491155955934.0:6@s.whatsapp.net", ], "PictureID": "1582328807", "Status": "🇦🇷", "VerifiedName": null } } }, "success": true } 
+        400:
+          description: Missing or invalid Phone array or identifier.
   /user/check:
     post:
       tags:
@@ -2605,6 +3059,46 @@ paths:
             application/json:
               schema:
                 example: { "code": 500, "error": "error rejecting call: connection failed", "success": false }
+  /group/stats:
+    get:
+      tags: [Group]
+      summary: Compute group activity from retained history
+      description: |
+        Aggregates retained history by sender, day and message type, with active
+        sender and silent member counts. Requires history to be enabled.
+        Messages without a sender count toward daily and type totals only.
+        The stdio method `group.stats` accepts the same parameters.
+      security: [{ApiKeyAuth: []}]
+      parameters:
+        - in: query
+          name: groupJID
+          required: true
+          description: Bare group ID or @g.us JID without device or agent segments
+          schema: {type: string}
+        - in: query
+          name: days
+          schema: {type: integer, minimum: 1, maximum: 365, default: 30}
+        - in: query
+          name: tz
+          description: Time zone for ByDay. Defaults to America/Sao_Paulo with UTC fallback.
+          schema: {type: string, default: America/Sao_Paulo, example: UTC}
+      responses:
+        '200':
+          description: Activity by day, sender and type
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      Truncated:
+                        type: boolean
+                        description: "True when only the newest 200,000 matching history rows were used. Omitted otherwise."
+        '400': {description: "Invalid group JID, days or time zone"}
+        '401': {description: Invalid user token}
+        '500': {description: No active session or database error}
   /group/create:
     post:
       tags:
@@ -4652,7 +5146,9 @@ definitions:
       - Phone
     properties:
       Phone:
-        type: object
+        type: array
+        items:
+          type: string
         example: ["5491155553934","5491155553935"]
   Checkavatar:
     type: object

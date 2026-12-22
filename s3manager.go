@@ -436,12 +436,15 @@ func (m *S3Manager) DeleteAllUserObjects(ctx context.Context, userID string) err
 			toDelete = append(toDelete, types.ObjectIdentifier{Key: obj.Key})
 			// Delete in batches of 1000 (S3 limit)
 			if len(toDelete) == 1000 {
-				_, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+				delOut, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 					Bucket: aws.String(config.Bucket),
 					Delete: &types.Delete{Objects: toDelete},
 				})
 				if err != nil {
 					return fmt.Errorf("failed to delete objects for user %s: %w", userID, err)
+				}
+				if delOut != nil && len(delOut.Errors) > 0 {
+					return fmt.Errorf("failed to delete %d objects for user %s (first: %s: %s)", len(delOut.Errors), userID, aws.ToString(delOut.Errors[0].Key), aws.ToString(delOut.Errors[0].Message))
 				}
 				toDelete = nil
 			}
@@ -456,12 +459,15 @@ func (m *S3Manager) DeleteAllUserObjects(ctx context.Context, userID string) err
 
 	// Delete any remaining objects
 	if len(toDelete) > 0 {
-		_, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		delOut, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 			Bucket: aws.String(config.Bucket),
 			Delete: &types.Delete{Objects: toDelete},
 		})
 		if err != nil {
 			return fmt.Errorf("failed to delete objects for user %s: %w", userID, err)
+		}
+		if delOut != nil && len(delOut.Errors) > 0 {
+			return fmt.Errorf("failed to delete %d objects for user %s (first: %s: %s)", len(delOut.Errors), userID, aws.ToString(delOut.Errors[0].Key), aws.ToString(delOut.Errors[0].Message))
 		}
 	}
 
