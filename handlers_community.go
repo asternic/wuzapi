@@ -65,7 +65,13 @@ func parseServerJID(value, server, field string) (types.JID, error) {
 	}) >= 0 || strings.Count(value, "@") > 1 {
 		return types.EmptyJID, fmt.Errorf("invalid %s: expected a %s JID", field, server)
 	}
-	if !strings.Contains(value, "@") {
+	// Reject device and agent syntax before ParseJID narrows numeric fields.
+	// Both zero and overflowing values could otherwise pass as a plain JID.
+	local, _, explicit := strings.Cut(value, "@")
+	if strings.ContainsAny(local, ".:") {
+		return types.EmptyJID, fmt.Errorf("invalid %s: expected a %s JID", field, server)
+	}
+	if !explicit {
 		value += "@" + server
 	}
 	jid, err := types.ParseJID(value)
@@ -222,7 +228,9 @@ func decodePicture(value string) ([]byte, error) {
 	if i := strings.Index(value, ";base64,"); strings.HasPrefix(value, "data:") && i > 0 {
 		value = value[i+len(";base64,"):]
 	}
-	if base64.StdEncoding.DecodedLen(len(value)) > maxNewsletterPictureBytes {
+	// DecodedLen includes up to two padding bytes. Bound the encoded input
+	// first, then check the actual decoded length for the final quantum.
+	if len(value) > base64.StdEncoding.EncodedLen(maxNewsletterPictureBytes) {
 		return nil, fmt.Errorf("Picture exceeds maximum size of %d bytes", maxNewsletterPictureBytes)
 	}
 	data, err := base64.StdEncoding.DecodeString(value)
@@ -716,21 +724,25 @@ func computeGroupStats(rows []historyRow, members []groupMember, loc *time.Locat
 		}
 		st.Messages++
 		st.ByType[row.MessageType]++
-		sender := resolveSender(row.SenderJID)
+		sentAt := row.Timestamp
+		if row.SentAt != nil {
+			sentAt = *row.SentAt
+		}
+		days[sentAt.In(loc).Format("2006-01-02")]++
+		// Keep unattributed messages in totals, but never invent a sender.
+		sender := resolveSender(strings.TrimSpace(row.SenderJID))
+		if sender == "" {
+			continue
+		}
 		ss := senders[sender]
 		if ss == nil {
 			ss = &senderStat{Sender: sender}
 			senders[sender] = ss
 		}
 		ss.Messages++
-		sentAt := row.Timestamp
-		if row.SentAt != nil {
-			sentAt = *row.SentAt
-		}
 		if t := sentAt.Unix(); t > ss.LastAt {
 			ss.LastAt = t
 		}
-		days[sentAt.In(loc).Format("2006-01-02")]++
 	}
 	for _, ss := range senders {
 		st.BySender = append(st.BySender, *ss)

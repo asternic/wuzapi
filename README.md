@@ -376,6 +376,10 @@ When enabled:
 * This works alongside webhook configurations - events will be sent to both RabbitMQ and any configured webhooks
 * The integration is global and affects all instances
 
+WuzAPI tries to connect once during startup. If that attempt fails or the
+connection later drops, it retries in the background after 3 seconds, doubling
+the delay up to 60 seconds. Events missed during an outage are not replayed.
+
 ### Webhook TLS verification
 
 By default, webhook deliveries do not verify the receiver's TLS certificate, so

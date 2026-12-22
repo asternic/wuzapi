@@ -607,7 +607,7 @@ func TestMediaUserAndGlobalWebhooks(t *testing.T) {
 			global := receiver("global-secret")
 			defer global.Close()
 			*globalWebhook = global.URL
-			userinfocache.Set("media-token", Values{m: map[string]string{"Name": "instance", "Events": "All", "Webhook": user.URL, "HmacKeyEncrypted": base64.StdEncoding.EncodeToString(userKey)}}, 0)
+			userinfocache.Set("media-token", Values{m: map[string]string{"Id": "media-user", "Name": "instance", "Events": "All", "Webhook": user.URL, "HmacKeyEncrypted": base64.StdEncoding.EncodeToString(userKey)}}, 0)
 			defer userinfocache.Delete("media-token")
 			clientManager.SetHTTPClient("media-user", resty.New())
 			defer clientManager.DeleteHTTPClient("media-user")

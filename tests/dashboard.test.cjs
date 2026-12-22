@@ -20,6 +20,66 @@ function setup() {
   return {context,document};
 }
 
+function setupPasskey() {
+  const {context: c, document: d} = setup();
+  const requests = [];
+  const modal = {modal() { return this; }};
+  c.$ = () => modal;
+  c.$.toast = () => {};
+  let poll;
+  c.setTimeout = fn => { poll = fn; return 1; };
+  c.clearTimeout = () => { poll = null; };
+  let status = {};
+  c.fetch = async (url, options) => {
+    const path = new URL(url).pathname;
+    requests.push({path, body: options.body && JSON.parse(options.body)});
+    return {ok: true, json: async () => ({success: true, data: path.endsWith('status') ? status : {status: 'passkey_response_sent'}})};
+  };
+  c.showPasskeyModal({});
+  d.getElementById('passkeyResponseInput').value = '{}';
+  return {c, d, requests, setStatus(value) { status = value; }, poll: () => poll()};
+}
+
+test('passkey confirmation requires a code and explicit approval', async () => {
+  const {c, d, requests, setStatus, poll} = setupPasskey();
+  await c.submitPasskeyResponse();
+  await c.confirmPasskeyCode();
+  assert.deepEqual(requests.map(r => r.path), ['/session/passkey-response', '/session/passkey-status']);
+  setStatus({confirmationCode: 'fixture'});
+  await poll();
+  assert.equal(d.getElementById('passkeyConfirmationCode').textContent, 'fixture');
+  assert.equal(d.getElementById('confirmPasskeyBtn').style.display, '');
+  assert.ok(requests.every(r => !r.path.endsWith('confirm')));
+  setStatus({loggedIn: true});
+  await Promise.all([c.confirmPasskeyCode(), c.confirmPasskeyCode()]);
+  assert.deepEqual(requests.filter(r => r.path.endsWith('confirm')), [
+    {path: '/session/passkey-confirm', body: {code: 'fixture'}}
+  ]);
+  assert.equal(d.getElementById('passkeyConfirmationCode').textContent, '');
+});
+
+test('automatic passkey pairing never sends a manual confirmation', async () => {
+  const {c, d, requests, setStatus} = setupPasskey();
+  setStatus({loggedIn: true});
+  await c.submitPasskeyResponse();
+  await c.confirmPasskeyCode();
+  assert.ok(requests.every(r => !r.path.endsWith('confirm')));
+  assert.equal(d.getElementById('confirmPasskeyBtn').style.display, 'none');
+});
+
+test('closing the passkey modal ignores a late status result', async () => {
+  const {c, d, poll} = setupPasskey();
+  await c.submitPasskeyResponse();
+  let finish;
+  c.fetch = () => new Promise(resolve => { finish = resolve; });
+  const pending = poll();
+  c.clearPasskeyPolling();
+  finish({ok: true, json: async () => ({data: {confirmationCode: 'fixture'}})});
+  await pending;
+  assert.equal(d.getElementById('passkeyConfirmationCode').textContent, '');
+  assert.equal(d.getElementById('confirmPasskeyBtn').style.display, 'none');
+});
+
 test('mention-all sends group flag and clears it when recipient changes', async () => {
   const {context:c,document:d}=setup();const phone=d.getElementById('messagesendphone');const box=d.getElementById('messageMentionAll');
   phone.value='123-456@g.us';c.updateMentionAllAvailability();assert.equal(box.disabled,false);box.checked=true;
@@ -54,4 +114,43 @@ test('stale business results cannot overwrite another account lookup',async()=>{
   d.getElementById('userinfoinput').value='456';c.resetBusinessProfile();
   finish({ok:true,json:async()=>({success:true,data:{Address:'Old account'}})});await pending;
   assert.equal(d.getElementById('businessProfileContainer').textContent,'');assert.equal(d.getElementById('businessProfileContainer').classList.contains('hidden'),true);
+});
+
+test('proxy form keeps the masked address out of webhook updates', async () => {
+  const {context: c, document: d} = setup();
+  const masked = 'socks5://fixture:xxxxx@192.0.2.1:1080';
+  const input = d.getElementById('proxyUrl');
+  input.value = 'stale';
+  c.$ = selector => {
+    const el = d.getElementById(selector.slice(1));
+    return {
+      val(value) { if (value === undefined) return el.value; el.value = value; return this; },
+      attr(name, value) { el[name] = value; },
+      prop(name, value) { el[name] = value; },
+      is() { return el.checked; },
+      addClass() {}, removeClass() {}, toggleClass() {}, checkbox() {}, modal() {}
+    };
+  };
+  c.showSuccess = () => {};
+  c.showError = message => assert.fail(message);
+  const posts = [];
+  c.fetch = async (url, options) => {
+    if (url.endsWith('/session/status')) {
+      return {ok: true, json: async () => ({code: 200, data: {
+        proxy_config: {enabled: true, proxy_url: masked, webhook_use_proxy: true}
+      }})};
+    }
+    assert.ok(url.endsWith('/session/proxy'));
+    posts.push(JSON.parse(options.body));
+    return {json: async () => ({success: true})};
+  };
+  await c.loadProxyConfig();
+  assert.equal(input.placeholder, masked);
+  assert.equal(input.value, '');
+  d.getElementById('proxyWebhookUseProxy').checked = false;
+  await c.saveProxyConfig();
+  assert.deepEqual(posts[0], {enable: true, webhook_use_proxy: false});
+  input.value = 'http://192.0.2.2:8080';
+  await c.saveProxyConfig();
+  assert.equal(posts[1].proxy_url, 'http://192.0.2.2:8080');
 });

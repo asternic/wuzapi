@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
@@ -18,6 +21,12 @@ func TestParseServerJIDRejectsMalformedExtraAtDeviceAndWhitespace(t *testing.T) 
 	bad := []string{
 		"123@g.us@evil",
 		"123:5@g.us",
+		"123:0@g.us",
+		"123.0:0@g.us",
+		"123:65536@g.us",
+		"123.256@g.us",
+		"123:0",
+		"123.0",
 		"123.1:2@g.us",
 		"123 456@g.us",
 		"123\n@g.us",
@@ -104,6 +113,12 @@ func TestGroupStatsSilentMembersIgnoresEmptySenderAndSupportsTZ(t *testing.T) {
 	}
 
 	st := computeGroupStats(rows, members, time.UTC)
+	if st.ActiveSenders != 1 || len(st.BySender) != 1 || st.BySender[0].Sender != "111@lid" {
+		t.Errorf("unexpected sender counts: %d, %+v", st.ActiveSenders, st.BySender)
+	}
+	if st.Messages != 2 || st.ByType["text"] != 2 || len(st.ByDay) != 1 || st.ByDay[0].Messages != 2 {
+		t.Error("messages without a sender must still count toward totals")
+	}
 	if st.SilentMembers != 2 {
 		t.Fatalf("SilentMembers = %d, want 2 (empty sender row must not mark members active)", st.SilentMembers)
 	}
@@ -170,5 +185,65 @@ func TestStartupPendingClearedAfterManualConnectSessionExits(t *testing.T) {
 
 	if _, ok := startupConnectAt("manual"); ok {
 		t.Fatal("user remained in startupPending after manual connect session exited")
+	}
+}
+
+func TestNewsletterJIDRejectsDeviceAndAgentSegments(t *testing.T) {
+	for _, input := range []string{"123:0@newsletter", "123.0:0@newsletter", "123:65536", "123.256"} {
+		if _, err := parseServerJID(input, types.NewsletterServer, "JID"); err == nil {
+			t.Errorf("accepted %q", input)
+		}
+	}
+	if jid, err := parseServerJID("123-456@g.us", types.GroupServer, "JID"); err != nil || jid.User != "123-456" {
+		t.Fatal("rejected legacy group identifier")
+	}
+}
+
+func TestDecodePicturePaddedBoundary(t *testing.T) {
+	for _, size := range []int{maxNewsletterPictureBytes - 1, maxNewsletterPictureBytes, maxNewsletterPictureBytes + 1} {
+		value := base64.StdEncoding.EncodeToString(make([]byte, size))
+		if size == maxNewsletterPictureBytes {
+			value = "data:image/png;base64," + value
+		}
+		data, err := decodePicture(value)
+		if size > maxNewsletterPictureBytes {
+			if err == nil {
+				t.Error("accepted one byte over the limit")
+			}
+		} else if err != nil || len(data) != size {
+			t.Errorf("size %d decoded to %d bytes: %v", size, len(data), err)
+		}
+	}
+}
+
+func TestStdioGroupStatsForwardsTimezone(t *testing.T) {
+	s := &server{router: mux.NewRouter()}
+	s.router.HandleFunc("/group/stats", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("tz") != "America/Argentina/Buenos_Aires" || q.Get("days") != "7" || q.Get("groupJID") != "123@g.us" {
+			t.Errorf("unexpected query %v", q)
+		}
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	})
+	result := executeRequest(t, s, newRequest("stats", "group.stats", map[string]any{"groupJID": "123@g.us", "days": 7, "tz": "America/Argentina/Buenos_Aires", "token": "stats-test"}).toJSON(t))
+	assertJSONRPC20Success(t, result, "stats")
+}
+
+func TestRejectedManualStartKeepsPendingEntry(t *testing.T) {
+	s := makeTestServer(t)
+	const id = "rejected-manual"
+	insertStartupUser(t, s, id, id, 1)
+	startupPending.setAll(map[string]time.Time{id: time.Now().Add(time.Hour)})
+	t.Cleanup(startupPending.clear)
+	stoppedStartupContext(t)
+	kill, _, err := s.prepareClientStart(id, true)
+	if kill != nil {
+		deleteKillChannel(id, kill)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected shutdown cancellation, got %v", err)
+	}
+	if _, ok := startupConnectAt(id); !ok {
+		t.Fatal("failed reservation consumed the pending entry")
 	}
 }

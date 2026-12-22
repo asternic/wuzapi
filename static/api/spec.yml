@@ -311,7 +311,7 @@ paths:
       tags:
         - Admin
       summary: Delete a user from DB
-      description: Deletes a user by their ID.
+      description: Removes the user, disappearing-chat settings and cached credentials. Preserves message history, files and device credentials.
       security:
         - AdminAuth: []
       parameters:
@@ -329,12 +329,14 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"id":"6b927654cada7635a4586bf8fad260a3"},"details":"User deleted successfully","success":true}
+        404:
+          description: User not found. Related records are unchanged.
   /admin/users/{id}/full:
     delete:
       tags:
         - Admin
       summary: Delete a user from DB and S3, logout and disconnect from whatsapp and clear it up from memory
-      description: Stops the session, attempts remote logout, deletes safely identified credentials, and removes the user, history, memory state and local/S3 files. Ambiguous ownership returns 409 and retains the user and devices. File cleanup is best effort.
+      description: Stops the session, attempts remote logout, deletes safely identified credentials, and removes the user, history, memory state and local/S3 files. Ambiguous ownership returns 409 and retains the user and devices. File cleanup is best effort. If S3 cleanup fails, HTTP 200 includes data.warning.
       security:
         - AdminAuth: []
       parameters:
@@ -367,7 +369,7 @@ paths:
         Explicitly opts into preserving credentials. Stops the session without remote logout,
         removes the user and history atomically, and cleans up memory and local/S3 files.
         Never resolves, deletes or reassigns WhatsApp devices. Devices remain linked to the phone.
-        File cleanup is best effort. Orphaned credentials require separate cleanup.
+        File cleanup is best effort. If S3 cleanup fails, HTTP 200 includes data.warning. Orphaned credentials require separate cleanup.
         A previous failed full deletion is not required. No request body is needed.
         Stdio method admin.users.delete.preserve_devices accepts userId and adminToken.
       security:
@@ -543,6 +545,61 @@ paths:
           description: User has no proxy assigned from the pool
         409:
           description: Session is active or its proxy assignment changed concurrently
+  /newsletter/create:
+    post:
+      tags: [Newsletter]
+      summary: Create a WhatsApp channel
+      description: Stdio method newsletter.create. The stdio line limit is 512 KiB.
+      security: [{ApiKeyAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [Name]
+              properties:
+                Name: {type: string, minLength: 1}
+                Description: {type: string}
+                Picture: {type: string, description: "Base64 or data URL with up to 5 MiB (5,242,880 bytes) of decoded image data."}
+      responses:
+        '200': {description: Channel metadata}
+        '400': {description: Missing name or invalid or oversized picture}
+  /newsletter/info:
+    get:
+      tags: [Newsletter]
+      summary: Get channel metadata
+      description: Supply jid or code. Stdio method newsletter.info.
+      security: [{ApiKeyAuth: []}]
+      parameters:
+        - {in: query, name: jid, schema: {type: string}, description: Bare channel ID or newsletter JID}
+        - {in: query, name: code, schema: {type: string}, description: Invite key or link with a nonempty key}
+      responses:
+        '200': {description: Channel metadata}
+        '400': {description: Missing identifier or invalid JID or invite key}
+  /newsletter/markviewed:
+    post:
+      tags: [Newsletter]
+      summary: Mark channel posts as viewed
+      description: Stdio method newsletter.markviewed.
+      security: [{ApiKeyAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [JID, ServerIDs]
+              properties:
+                JID: {type: string, description: "Bare ID or @newsletter JID without device or agent segments"}
+                ServerIDs:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items: {type: integer, minimum: 1}
+      responses:
+        '200': {description: Channel JID and number of posts marked as viewed}
+        '400': {description: Invalid channel JID or list of server IDs}
   /newsletter/list:
     get:
       tags:
@@ -957,7 +1014,9 @@ paths:
       tags:
         - Session
       summary: Get passkey pairing status
-      description: "Checks if there is a pending passkey pairing request for this session.\n\nReturns passkeyPending=true with the publicKey challenge data if the device initiated passkey pairing instead of QR."
+      description: |
+        Returns passkeyPending and publicKey for a WebAuthn request. After the response,
+        wait for confirmationCode or loggedIn=true. Automatic pairing skips the code.
       security:
         - ApiKeyAuth: []
       responses:
@@ -997,7 +1056,19 @@ paths:
       tags:
         - Session
       summary: Confirm passkey pairing code
-      description: "Confirms that the 8-character pairing code was displayed to the user and matches the code on the phone.\n\nThis endpoint must be called after receiving a webhook with the PasskeyConfirmation event."
+      description: |
+        Confirm only after the user verifies the code from passkey status or the
+        PasskeyConfirmation webhook. Omit this call for automatic pairing.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                  description: The code displayed to the user. A stale value returns HTTP 400.
       security:
         - ApiKeyAuth: []
       responses:
@@ -1018,7 +1089,9 @@ paths:
       summary: Set Proxy Configuration
       description: |
         Sets or disables the proxy configuration for the user.
-        Provide a JSON payload with "proxy_url" (e.g. "http://host:port" or "socks5://user:pass@host:port") and "enable" (boolean).
+        Disconnect first. With enable=true, omit proxy_url to keep the current credentials and pool assignment.
+        A new URL replaces the proxy. With enable=false the proxy and pool assignment are cleared.
+        Passwords in responses are masked as xxxxx. A stale masked URL is rejected.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1039,7 +1112,6 @@ paths:
                   description: Whether webhook deliveries use the configured proxy. When omitted, the existing per-user value is preserved.
                   example: true
               required:
-                - proxy_url
                 - enable
       responses:
         "200":
@@ -1054,7 +1126,7 @@ paths:
                     example: Proxy configured successfully
                   ProxyURL:
                     type: string
-                    example: socks5://user:pass@host:port
+                    example: socks5://user:xxxxx@host:1080
                   webhook_use_proxy:
                     type: boolean
                     example: true
@@ -1407,7 +1479,7 @@ paths:
       tags:
         - User
       summary: Gets information about users on WhatsApp
-      description: Gets extra information about users on WhatsApp
+      description: Accepts numbers with an optional leading plus sign and explicit user JIDs including LIDs. An invalid entry rejects the entire request before lookup.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1425,6 +1497,8 @@ paths:
             application/json:
               schema:
                 example: { "code": 200, "data": { "Users": { "5491155553935@s.whatsapp.net": { "Devices": [], "PictureID": "", "Status": "", "VerifiedName": null }, "5491155553934@s.whatsapp.net": { "Devices": [ "5491155553934.0:0@s.whatsapp.net", "5491155955934.0:6@s.whatsapp.net", ], "PictureID": "1582328807", "Status": "🇦🇷", "VerifiedName": null } } }, "success": true } 
+        400:
+          description: Missing or invalid Phone array or identifier.
   /user/check:
     post:
       tags:
@@ -2016,6 +2090,8 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
+        422:
+          description: Automatic conversion rejected the input format or could not convert the media.
   /chat/send/document:
     post:
       tags:
@@ -2060,6 +2136,8 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
+        422:
+          description: Automatic conversion rejected the input format or could not convert the media.
   /chat/send/sticker:
     post:
       tags:
@@ -2541,6 +2619,42 @@ paths:
             application/json:
               schema:
                 example: { "code": 500, "error": "error rejecting call: connection failed", "success": false }
+  /group/stats:
+    get:
+      tags: [Group]
+      summary: Compute group activity from retained history
+      description: |
+        Stdio method group.stats accepts the same parameters. Unattributed messages count
+        toward totals by day and type without affecting sender or silent member counts.
+      security: [{ApiKeyAuth: []}]
+      parameters:
+        - in: query
+          name: groupJID
+          required: true
+          description: Bare group ID or @g.us JID without device or agent segments
+          schema: {type: string}
+        - in: query
+          name: days
+          schema: {type: integer, minimum: 1, maximum: 365, default: 30}
+        - in: query
+          name: tz
+          description: Time zone for ByDay. Defaults to America/Sao_Paulo with UTC fallback.
+          schema: {type: string, default: America/Sao_Paulo, example: UTC}
+      responses:
+        '200':
+          description: Activity by day, sender and type
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      Truncated:
+                        type: boolean
+                        description: "True when only the newest 200,000 matching history rows were used. Omitted otherwise."
+        '400': {description: "Invalid group JID, days or time zone"}
   /group/create:
     post:
       tags:
@@ -3790,7 +3904,8 @@ definitions:
           pathStyle:
             type: boolean
             example: true
-            description: "Enable path style for the user, default is false"
+            default: true
+            description: "Use path-style addressing for new users."
           publicURL:
             type: string
             example: "https://s3.amazonaws.com"
@@ -3798,11 +3913,13 @@ definitions:
           mediaDelivery:
             type: string
             example: "both"
-            description: "Media delivery type for the user, default is both"
+            default: base64
+            description: "An omitted or empty delivery mode defaults to base64 when creating a user."
           retentionDays:
             type: integer
             example: 30
-            description: "Retention days for the user, default is 30"
+            default: 30
+            description: "Retention in days for new users. Set to 0 for no expiration."
       history:
         type: integer
         example: 0
@@ -4585,7 +4702,9 @@ definitions:
       - Phone
     properties:
       Phone:
-        type: object
+        type: array
+        items:
+          type: string
         example: ["5491155553934","5491155553935"]
   Checkavatar:
     type: object

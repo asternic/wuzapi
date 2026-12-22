@@ -10,6 +10,14 @@ import (
 	"github.com/jmoiron/sqlx"
 )
 
+func sqliteReadOnlyURI(absPath string) string {
+	slashPath := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
+	return (&url.URL{Scheme: "file", Path: slashPath, RawQuery: "mode=ro"}).String()
+}
+
 func migrateSQLiteUsers(destination, source string) error {
 	if _, err := os.Stat(source); os.IsNotExist(err) {
 		return nil
@@ -37,7 +45,7 @@ func migrateSQLiteUsers(destination, source string) error {
 	if err != nil {
 		return err
 	}
-	uri := (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro"}).String()
+	uri := sqliteReadOnlyURI(path)
 	if _, err := tx.Exec("ATTACH DATABASE ? AS legacy_users", uri); err != nil {
 		return err
 	}

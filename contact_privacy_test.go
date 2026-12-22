@@ -156,24 +156,101 @@ func TestPairingReappliesContactPrivacyAfterTheDeviceIsSaved(t *testing.T) {
 
 		device := container.NewDevice()
 		applyContactPrivacy(device, contactStoreSkipped())
+		client := &MyClient{WAClient: whatsmeow.NewClient(device, nil), userID: "paired", token: "paired", db: db, s: s}
+		client.initHistorySource(device)
 		device.ID = &jid
 		device.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{}, AccountSignature: make([]byte, 64), AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
 		if err := device.Save(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if _, discarded := device.Contacts.(discardContactStore); discarded {
-			t.Fatal("expected the first save of a new device to install the SQL stores")
+		if _, discarded := device.Contacts.(discardContactStore); !discarded {
+			t.Fatalf("contacts store immediately after Save() is %T, want discardContactStore", device.Contacts)
+		}
+		if _, discarded := device.ChatSettings.(discardChatSettingsStore); !discarded {
+			t.Fatalf("chat settings store immediately after Save() is %T, want discardChatSettingsStore", device.ChatSettings)
 		}
 
+		source := client.historySource.Load()
+		if source == nil || source.owner != jid.ToNonAD().String() || source.aliases == nil {
+			t.Fatal("history source not initialized before PairSuccess")
+		}
+		if _, ok := source.contacts.(discardContactStore); !ok {
+			t.Fatal("history source bypassed contact privacy")
+		}
+
+		// WASA root secret must still delegate to the newly initialized SQL store.
+		chat := types.NewJID("15557654321", types.DefaultUserServer)
+		if err := device.ChatSettings.PutWASARootSecretID(context.Background(), chat, "wasa-secret-1"); err != nil {
+			t.Fatalf("PutWASARootSecretID after Save(): %v", err)
+		}
+		gotSecret, err := device.ChatSettings.GetWASARootSecretID(context.Background(), chat)
+		if err != nil || gotSecret != "wasa-secret-1" {
+			t.Fatalf("GetWASARootSecretID after Save() = %q, %v; want wasa-secret-1", gotSecret, err)
+		}
+		// Writing a contact or pinned setting must not persist anything.
+		if err := device.Contacts.PutContactName(context.Background(), chat, "Alice", "Alice"); err != nil {
+			t.Fatalf("PutContactName: %v", err)
+		}
+		if err := device.ChatSettings.PutPinned(context.Background(), chat, true); err != nil {
+			t.Fatalf("PutPinned: %v", err)
+		}
+		var contactRows, pinnedRows int
+		if err := db.Get(&contactRows, "SELECT COUNT(*) FROM whatsmeow_contacts"); err != nil || contactRows != 0 {
+			t.Fatalf("expected 0 whatsmeow_contacts rows, got %d (err=%v)", contactRows, err)
+		}
+		if err := db.Get(&pinnedRows, "SELECT COUNT(*) FROM whatsmeow_chat_settings WHERE pinned = true"); err != nil || pinnedRows != 0 {
+			t.Fatalf("expected 0 pinned whatsmeow_chat_settings rows, got %d (err=%v)", pinnedRows, err)
+		}
+
+		// PairSuccess must leave privacy stores intact without racing or double-wrapping.
 		insertDeviceTestUser(t, s, "paired", "", "")
-		client := &MyClient{WAClient: whatsmeow.NewClient(device, nil), userID: "paired", token: "paired", db: db, s: s}
 		client.myEventHandler(&events.PairSuccess{ID: jid})
 
 		if _, discarded := device.Contacts.(discardContactStore); !discarded {
 			t.Fatalf("contacts store after pairing is %T", device.Contacts)
 		}
-		if _, discarded := device.ChatSettings.(discardChatSettingsStore); !discarded {
+		wrapped, ok := device.ChatSettings.(discardChatSettingsStore)
+		if !ok {
 			t.Fatalf("chat settings store after pairing is %T", device.ChatSettings)
+		}
+		if _, doubleWrapped := wrapped.ChatSettingsStore.(discardChatSettingsStore); doubleWrapped {
+			t.Fatal("chat settings store was double-wrapped")
+		}
+	})
+}
+
+func TestContactPrivacyConcurrentReadDuringDeviceSave(t *testing.T) {
+	historyDrivers(t, func(t *testing.T, db *sqlx.DB) {
+		deviceTestServer(t, db)
+		device := savedTestDevice(t, "15551234567:95@s.whatsapp.net")
+		applyContactPrivacy(device, true)
+		ctx := context.Background()
+
+		// After pairing, whatsmeow can save a profile update while another
+		// goroutine reads contacts. Under -race even rewriting the same
+		// discard store is an unsafe write to the shared interface.
+		started := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			close(started)
+			for i := 0; i < 1000; i++ {
+				if _, err := device.Contacts.GetAllContacts(ctx); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}()
+		<-started
+		saveErr := device.Save(ctx)
+		if err := <-done; err != nil {
+			t.Errorf("read contacts: %v", err)
+		}
+		if saveErr != nil {
+			t.Fatalf("save paired device: %v", saveErr)
+		}
+		if _, ok := device.Contacts.(discardContactStore); !ok {
+			t.Fatalf("contacts store after repeated save is %T", device.Contacts)
 		}
 	})
 }
