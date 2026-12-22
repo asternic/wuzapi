@@ -142,6 +142,7 @@ type PendingPasskeyState struct {
 	Confirmation *events.PairPasskeyConfirmation
 	Client       *whatsmeow.Client
 	CreatedAt    time.Time
+	confirming   bool // guarded by pendingPasskeyMu
 }
 
 // passkeyStateTTL is how long a pending passkey request lives before being
@@ -181,23 +182,38 @@ func storePendingPasskey(userID string, state *PendingPasskeyState) {
 	pendingPasskeyMu.Unlock()
 }
 
-func getAndConsumePendingPasskey(userID string) *PendingPasskeyState {
+// A request body or a WhatsApp round trip can outlive its pairing attempt.
+func consumePendingPasskey(userID string, expected *PendingPasskeyState) bool {
 	pendingPasskeyMu.Lock()
-	state, ok := pendingPasskeyRequests[userID]
-	if ok {
-		delete(pendingPasskeyRequests, userID)
+	defer pendingPasskeyMu.Unlock()
+	if expected == nil || pendingPasskeyRequests[userID] != expected {
+		return false
 	}
-	pendingPasskeyMu.Unlock()
-	if !ok {
-		return nil
-	}
-	return state
+	delete(pendingPasskeyRequests, userID)
+	return true
 }
 
-func deletePendingPasskey(userID string) {
+func beginPasskeyConfirmation(userID string, state *PendingPasskeyState) bool {
 	pendingPasskeyMu.Lock()
-	delete(pendingPasskeyRequests, userID)
-	pendingPasskeyMu.Unlock()
+	defer pendingPasskeyMu.Unlock()
+	if state == nil || state.Confirmation == nil || state.Client == nil || pendingPasskeyRequests[userID] != state || state.confirming {
+		return false
+	}
+	state.confirming = true
+	return true
+}
+
+func endPasskeyConfirmation(userID string, state *PendingPasskeyState, success bool) {
+	pendingPasskeyMu.Lock()
+	defer pendingPasskeyMu.Unlock()
+	if pendingPasskeyRequests[userID] != state {
+		return
+	}
+	if success {
+		delete(pendingPasskeyRequests, userID)
+	} else {
+		state.confirming = false
+	}
 }
 
 // deletePendingPasskeyForClient drops the user's pending passkey request if it

@@ -957,7 +957,9 @@ paths:
       tags:
         - Session
       summary: Get passkey pairing status
-      description: "Checks if there is a pending passkey pairing request for this session.\n\nReturns passkeyPending=true with the publicKey challenge data if the device initiated passkey pairing instead of QR."
+      description: |
+        Returns passkeyPending and publicKey for a WebAuthn request. After the response,
+        wait for confirmationCode or loggedIn=true. Automatic pairing skips the code.
       security:
         - ApiKeyAuth: []
       responses:
@@ -997,7 +999,19 @@ paths:
       tags:
         - Session
       summary: Confirm passkey pairing code
-      description: "Confirms that the 8-character pairing code was displayed to the user and matches the code on the phone.\n\nThis endpoint must be called after receiving a webhook with the PasskeyConfirmation event."
+      description: |
+        Confirm only after the user verifies the code from passkey status or the
+        PasskeyConfirmation webhook. Omit this call for automatic pairing.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                  description: The code displayed to the user. A stale value returns HTTP 400.
       security:
         - ApiKeyAuth: []
       responses:
