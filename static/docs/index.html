@@ -424,6 +424,12 @@
             </div>
 
             <div class="endpoint">
+                <h3>Passkey pairing</h3>
+                <p>Use <code>GET /session/passkey-status</code> to retrieve the WebAuthn challenge. Submit the authenticator result as <code>response</code> to <code>POST /session/passkey-response</code>.</p>
+                <p>Wait for <code>confirmationCode</code> in passkey status. Show the code to the user and ask them to compare it with their phone. Only after a match, send the displayed value as <code>code</code> to <code>POST /session/passkey-confirm</code>. If <code>loggedIn</code> becomes true automatically, no manual confirmation is needed.</p>
+            </div>
+
+            <div class="endpoint">
                 <h3><span class="method get">GET</span> <span class="path">/session/status</span></h3>
                 <p>Gets the current connection and session status. While waiting for staged startup connect, the response also includes <code>startupPending: true</code> and <code>startupConnectAt</code>, an RFC3339 estimate. These fields also appear in <code>/admin/users</code> rows while waiting and are absent otherwise. Configure staging with <code>WUZAPI_STARTUP_CONNECT_GAP</code>; disconnecting a waiting session cancels its turn.</p>
                 
@@ -1900,104 +1906,20 @@
                 </div>
                 <h2 class="mb-0">Proxy</h2>
             </div>
-            <p>Configure an HTTP/HTTPS or SOCKS5 proxy for WhatsApp connections. Useful for network restrictions or enhanced privacy.</p>
-
+            <p>Disconnect the session before changing proxy settings.</p>
             <div class="endpoint">
-                <h3><span class="method get">GET</span> <span class="path">/proxy/config</span></h3>
-                <p>Gets the current proxy configuration.</p>
-                
-                <h4>Response:</h4>
-                <pre><code class="language-json">{
-  "code": 200,
-  "data": {
-    "proxy_url": "socks5://proxy.example.com:1080",
-    "username": "user",
-    "bypass_list": ["localhost", "127.0.0.1", "*.local"]
-  },
-  "success": true
-}</code></pre>
+                <h3><span class="method get">GET</span> <span class="path">/session/status</span></h3>
+                <p>Read <code>data.proxy_config</code> for the current settings. Proxy passwords are masked as <code>xxxxx</code>.</p>
             </div>
-
             <div class="endpoint">
-                <h3><span class="method put">PUT</span> <span class="path">/proxy/config</span></h3>
-                <p>Configures the proxy for this instance.</p>
-                
-                <h4>Body Parameters:</h4>
-                <table class="api-table">
-                    <thead>
-                        <tr>
-                            <th>Parameter</th>
-                            <th>Type</th>
-                            <th>Description</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <tr>
-                            <td class="required">proxy_url</td>
-                            <td>string</td>
-                            <td>Full proxy URL including protocol and port</td>
-                        </tr>
-                        <tr>
-                            <td>username</td>
-                            <td>string</td>
-                            <td>Username for proxy authentication</td>
-                        </tr>
-                        <tr>
-                            <td>password</td>
-                            <td>string</td>
-                            <td>Password for proxy authentication</td>
-                        </tr>
-                        <tr>
-                            <td>bypass_list</td>
-                            <td>Array[string]</td>
-                            <td>List of domains/IPs that should bypass the proxy</td>
-                        </tr>
-                    </tbody>
-                </table>
-                
-                <h4>Request Example:</h4>
+                <h3><span class="method post">POST</span> <span class="path">/session/proxy</span></h3>
+                <p>Use <code>enable: true</code> with an HTTP or SOCKS5 <code>proxy_url</code> to set a new proxy. Set <code>enable</code> to <code>false</code> to disable it and release the pool slot.</p>
+                <p>To change only webhook routing, omit the URL. This requires an existing proxy and preserves its credentials and pool assignment.</p>
                 <pre><code class="language-json">{
-  "proxy_url": "socks5://proxy.example.com:1080",
-  "username": "usuario",
-  "password": "senha123",
-  "bypass_list": ["localhost", "127.0.0.1", "*.local", "192.168.*"]
+  "enable": true,
+  "webhook_use_proxy": false
 }</code></pre>
-                
-                <h4>Response:</h4>
-                <pre><code class="language-json">{
-  "code": 200,
-  "data": {
-    "message": "Proxy configuration saved successfully"
-  },
-  "success": true
-}</code></pre>
-            </div>
-
-            <div class="endpoint">
-                <h3><span class="method post">POST</span> <span class="path">/proxy/test</span></h3>
-                <p>Tests the connection through the configured proxy.</p>
-                
-                <h4>Body Parameters:</h4>
-                <p>Same parameters as PUT /proxy/config endpoint (except bypass_list)</p>
-                
-                <h4>Response:</h4>
-                <pre><code class="language-json">{
-  "code": 200,
-  "data": {
-    "message": "Proxy connection test successful",
-    "response_time": "245ms"
-  },
-  "success": true
-}</code></pre>
-            </div>
-
-            <div class="alert alert-warning">
-                <strong>Supported URL Formats:</strong>
-                <ul>
-                    <li><strong>HTTP/HTTPS:</strong> <code>http://proxy.example.com:8080</code></li>
-                    <li><strong>SOCKS5:</strong> <code>socks5://proxy.example.com:1080</code></li>
-                    <li><strong>With authentication:</strong> <code>socks5://user:pass@proxy.example.com:1080</code></li>
-                </ul>
+                <p>Omitting <code>webhook_use_proxy</code> keeps the current setting. A stale masked URL returns HTTP 400.</p>
             </div>
         </section>
 

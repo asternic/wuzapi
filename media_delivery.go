@@ -85,7 +85,10 @@ func postMediaBody(ctx context.Context, client *http.Client, target, contentType
 	return resp.StatusCode, err
 }
 func deliverMediaHook(ctx context.Context, target, userID string, key []byte, event, enhanced *mediaFile, instance string) {
-	client := clientManager.GetHTTPClient(userID)
+	deliverMediaHookWithClient(ctx, clientManager.GetHTTPClient(userID), target, userID, key, event, enhanced, instance)
+}
+
+func deliverMediaHookWithClient(ctx context.Context, client *resty.Client, target, userID string, key []byte, event, enhanced *mediaFile, instance string) {
 	if client == nil {
 		return
 	}
@@ -149,12 +152,13 @@ func deliverMediaHook(ctx context.Context, target, userID string, key []byte, ev
 		log.Error().Err(publishErr).Msg("Failed to publish media error")
 	}
 }
-func sendMediaEvent(mycli *MyClient, postmap map[string]interface{}, userURL string) {
-	instance := ""
-	var key []byte
-	if info, ok := userinfocache.Get(mycli.token); ok {
-		instance = info.(Values).Get("Name")
-		key, _ = base64.StdEncoding.DecodeString(info.(Values).Get("HmacKeyEncrypted"))
+func sendMediaEvent(mycli *MyClient, postmap map[string]interface{}, info Values) {
+	userURL := info.Get("Webhook")
+	instance := info.Get("Name")
+	key, err := base64.StdEncoding.DecodeString(info.Get("HmacKeyEncrypted"))
+	if err != nil {
+		log.Error().Err(err).Msg("Failed to decode media HMAC key")
+		return
 	}
 	event, err := prepareMediaJSON(postmap)
 	if err != nil {
@@ -173,6 +177,7 @@ func sendMediaEvent(mycli *MyClient, postmap map[string]interface{}, userURL str
 		log.Error().Err(err).Msg("Failed to prepare media delivery")
 		return
 	}
+	httpClient := clientManager.GetHTTPClient(mycli.userID)
 	safeGo("deliverMediaEvent", func() {
 		defer event.Close()
 		defer enhanced.Close()
@@ -192,7 +197,7 @@ func sendMediaEvent(mycli *MyClient, postmap map[string]interface{}, userURL str
 			deliveries.Add(1)
 			safeGo("mediaWebhook", func() {
 				defer deliveries.Done()
-				deliverMediaHook(ctx, hook.url, mycli.userID, hook.key, event, enhanced, instance)
+				deliverMediaHookWithClient(ctx, httpClient, hook.url, mycli.userID, hook.key, event, enhanced, instance)
 			})
 		}
 		if err := publishMediaToRabbit(enhanced); err != nil {

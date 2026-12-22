@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -177,4 +179,125 @@ func TestShutdownActiveSessionsSignalsAndWaits(t *testing.T) {
 	if _, ok := getKillChannel(userID); ok {
 		t.Fatal("expected kill channel to be cleared after shutdownActiveSessions")
 	}
+}
+
+func TestSocketRecoveryKeepsSuccessfulConnectionContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var retained context.Context
+		client := &recoveryTestClient{connect: func(attempt context.Context) error {
+			retained = attempt
+			return nil
+		}}
+		newSocketRecovery(ctx, cancel, client).reconnect("successful-recovery")
+		time.Sleep(socketRecoveryDialTimeout + time.Second)
+		synctest.Wait()
+		if retained == nil || retained.Err() != nil {
+			t.Fatal("dial timeout canceled a successful connection")
+		}
+		cancel()
+		if retained.Err() != context.Canceled {
+			t.Fatal("recovered connection outlived session")
+		}
+	})
+}
+
+func TestShutdownRejectsInFlightStagedReservation(t *testing.T) {
+	const id = "late-startup"
+	s := makeTestServer(t)
+	insertStartupUser(t, s, id, id, 1)
+	previous := startupConnectCtx
+	ctx, cancel := context.WithCancel(context.Background())
+	startupConnectCtx = ctx
+	defer func() { cancel(); startupConnectCtx = previous }()
+	pending := &startupPendingSet{at: map[string]time.Time{id: time.Now()}}
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var startErr error
+	go func() {
+		defer close(done)
+		pending.startAttempt(ctx, startupName{ID: id}, func(startupName) startupOutcome {
+			close(entered)
+			<-release
+			_, _, startErr = s.prepareClientStart(id, false)
+			if startErr != nil {
+				return startupFailed
+			}
+			return startupStarted
+		})
+	}()
+	<-entered
+	cancel()
+	shutdownActiveSessions(time.Second)
+	close(release)
+	<-done
+	if ch, ok := getKillChannel(id); ok {
+		deleteKillChannel(id, ch)
+		t.Fatal("staged session registered after shutdown snapshot")
+	}
+	if !errors.Is(startErr, context.Canceled) {
+		t.Fatalf("reservation error = %v", startErr)
+	}
+}
+
+func TestDisconnectCannotStopReplacementDuringDatabaseWrite(t *testing.T) {
+	const id = "replacement"
+	s := makeTestServer(t)
+	insertStartupUser(t, s, id, id, 1)
+	s.db.SetMaxOpenConns(1)
+	// Hold the only connection until the old session has released its slot.
+	conn, err := s.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	kill := make(chan bool, 1)
+	setKillChannel(id, kill)
+	defer deleteKillChannel(id, kill)
+	old := whatsmeow.NewClient(&store.Device{}, nil)
+	clientManager.SetWhatsmeowClient(id, old)
+	defer clientManager.DeleteWhatsmeowClient(id)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := newSocketRecovery(ctx, cancel, old)
+	if !clientManager.registerSocketRecovery(id, r) {
+		t.Fatal("registration failed")
+	}
+	defer clientManager.removeSocketRecovery(id, r)
+	req := httptest.NewRequest(http.MethodPost, "/session/disconnect", nil)
+	req = req.WithContext(context.WithValue(req.Context(), "userinfo", Values{m: map[string]string{"Id": id}}))
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { defer close(done); s.Disconnect()(rec, req) }()
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("session cancellation waited for database")
+	}
+	clientManager.removeSocketRecovery(id, r)
+	clientManager.DeleteWhatsmeowClient(id)
+	deleteKillChannel(id, kill)
+	// Simulate a replacement installed outside normal admission. Even then
+	// the old request must not look up a new client during its final cleanup.
+	next := make(chan bool, 1)
+	setKillChannel(id, next)
+	defer deleteKillChannel(id, next)
+	fresh := whatsmeow.NewClient(&store.Device{}, nil)
+	clientManager.SetWhatsmeowClient(id, fresh)
+	conn.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("disconnect blocked")
+	}
+	if rec.Code != http.StatusOK || clientManager.GetWhatsmeowClient(id) != fresh || len(next) != 0 {
+		t.Fatal("old disconnect affected replacement")
+	}
+	deleteKillChannel(id, next)
+	clientManager.DeleteWhatsmeowClient(id)
+	ch, _, err := s.prepareClientStart(id, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteKillChannel(id, ch)
 }

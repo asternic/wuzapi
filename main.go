@@ -122,10 +122,16 @@ func parseAutomaticPresence(value string) (types.Presence, error) {
 // serialized through killchannelMu. The helpers below lock only around the map
 // access itself — never while sending on or receiving from a channel — so a
 // slow or absent receiver can never block another session.
-func setKillChannel(userID string, ch chan bool) {
+func setKillChannel(userID string, ch chan bool) error {
 	killchannelMu.Lock()
+	defer killchannelMu.Unlock()
+	// Shutdown cancels startupConnectCtx before taking this lock to collect
+	// active sessions. Each reservation is either visible or rejected.
+	if err := startupConnectCtx.Err(); err != nil {
+		return err
+	}
 	killchannel[userID] = ch
-	killchannelMu.Unlock()
+	return nil
 }
 
 func getKillChannel(userID string) (chan bool, bool) {
@@ -608,6 +614,11 @@ func main() {
 	} else {
 		runErr = startHTTPMode(s)
 	}
+	if container != nil {
+		if err := container.Close(); err != nil {
+			log.Error().Err(err).Msg("Failed to close sqlstore container")
+		}
+	}
 	if runErr != nil {
 		if err := db.Close(); err != nil {
 			log.Error().Err(err).Msg("Failed to close database connection")
@@ -648,39 +659,23 @@ func shutdownActiveSessions(timeout time.Duration) {
 	}
 }
 
-func closeRabbitOnShutdown() {
-	rabbitMu.Lock()
-	conn := rabbitConn
-	ch := rabbitChannel
-	rabbitConn = nil
-	rabbitChannel = nil
-	rabbitEnabled = false
-	rabbitMu.Unlock()
-	if ch != nil {
-		_ = ch.Close()
-	}
-	if conn != nil {
-		_ = conn.Close()
-	}
-}
-
-func shutdownRuntimeResources() {
+// Close admission before draining HTTP. The reservation check under
+// killchannelMu ensures even an in-flight startup cannot miss the snapshot.
+// Give each cleanup phase its own budget, including after an HTTP timeout.
+func shutdownServer(ctx context.Context, srv *http.Server) error {
 	stopStartupConnect()
-	shutdownActiveSessions(5 * time.Second)
-	if store, err := getMediaStore(); err == nil {
-		store.cancel()
+	var httpErr error
+	if srv != nil {
+		httpErr = srv.Shutdown(ctx)
 	}
-	mediaCtx, mediaCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer mediaCancel()
+	shutdownActiveSessions(5 * time.Second)
+	mediaCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	if err := shutdownMedia(mediaCtx); err != nil {
 		log.Error().Err(err).Msg("Media shutdown did not finish")
 	}
-	closeRabbitOnShutdown()
-	if container != nil {
-		if err := container.Close(); err != nil {
-			log.Error().Err(err).Msg("Failed to close sqlstore container")
-		}
-	}
+	CloseRabbitMQ()
+	return httpErr
 }
 
 func startHTTPMode(s *server) error {
@@ -726,18 +721,16 @@ func startHTTPMode(s *server) error {
 	select {
 	case err := <-srvErrCh:
 		log.Error().Err(err).Msg("HTTP listener error")
-		shutdownRuntimeResources()
+		_ = shutdownServer(context.Background(), nil)
 		return err
 	case <-done:
 		log.Warn().Msg("Stopping server...")
 		httpCtx, httpCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer httpCancel()
-		if err := srv.Shutdown(httpCtx); err != nil {
+		if err := shutdownServer(httpCtx, srv); err != nil {
 			log.Error().Err(err).Msg("Failed to stop server")
-			shutdownRuntimeResources()
 			return err
 		}
-		shutdownRuntimeResources()
 		log.Info().Msg("Server Exited Properly")
 		return nil
 	}
@@ -746,7 +739,7 @@ func startHTTPMode(s *server) error {
 func startStdioMode(s *server) error {
 	stdioServer := NewStdioServer(s)
 	err := stdioServer.Start()
-	shutdownRuntimeResources()
+	_ = shutdownServer(context.Background(), nil)
 	if err != nil {
 		log.Error().Err(err).Msg("Stdio server error")
 		return err

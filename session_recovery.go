@@ -112,9 +112,14 @@ func (r *socketRecovery) reconnect(userID string) {
 	// If normal auto-reconnect wins the race, ErrAlreadyConnected is harmless.
 	// Bound each attempt so logout/delete waiting on operation.Lock cannot hang
 	// indefinitely on a wedged dial, while still deriving from the session lifetime.
-	attemptCtx, cancelAttempt := context.WithTimeout(r.ctx, socketRecoveryDialTimeout)
-	defer cancelAttempt()
+	// Whatsmeow keeps this context for reads, keepalives and automatic
+	// reconnects. Disarm the timer on success and let the session cancel it.
+	attemptCtx, cancelAttempt := context.WithCancel(r.ctx)
+	timer := time.AfterFunc(socketRecoveryDialTimeout, cancelAttempt)
 	err := r.client.ConnectContext(attemptCtx)
+	if !timer.Stop() || err != nil {
+		cancelAttempt()
+	}
 	if err != nil && !errors.Is(err, whatsmeow.ErrAlreadyConnected) {
 		if r.active() {
 			log.Warn().Str("userID", userID).Err(err).Msg("Socket recovery connection attempt failed")
