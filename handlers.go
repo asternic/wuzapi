@@ -734,6 +734,11 @@ func (s *server) PairPhone() http.HandlerFunc {
 			return
 		}
 
+		phone, ok := phoneOnlyInput(t.Phone)
+		if !ok {
+			s.Respond(w, r, http.StatusBadRequest, errors.New("pairing requires a phone number"))
+			return
+		}
 		log.Info().Str("user_id", txtid).Msg("Requesting WhatsApp phone pairing code")
 
 		isLoggedIn := client.IsLoggedIn()
@@ -743,7 +748,7 @@ func (s *server) PairPhone() http.HandlerFunc {
 			return
 		}
 
-		linkingCode, err := client.PairPhone(context.Background(), t.Phone, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+		linkingCode, err := client.PairPhone(context.Background(), phone, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
 		if err != nil {
 			log.Error().Err(err).Str("user_id", txtid).Msg("Failed to request WhatsApp phone pairing code")
 			s.Respond(w, r, http.StatusBadRequest, err)
@@ -1221,7 +1226,7 @@ func (s *server) SendDocument() http.HandlerFunc {
 		// Publish sent message event to RabbitMQ
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
-		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, msg, resp.Timestamp)
+		s.publishSentMessageEvent(token, userID, txtid, recipient, t.Phone, msgid, msg, resp.Timestamp)
 
 		log.Info().Str("timestamp", fmt.Sprintf("%v", resp.Timestamp)).Str("id", msgid).Msg("Message sent")
 		response := map[string]interface{}{"Details": "Sent", "Timestamp": resp.Timestamp.Unix(), "Id": msgid}
@@ -1421,7 +1426,7 @@ func (s *server) SendAudio() http.HandlerFunc {
 
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
-		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, msg, resp.Timestamp)
+		s.publishSentMessageEvent(token, userID, txtid, recipient, t.Phone, msgid, msg, resp.Timestamp)
 
 		log.Info().Str("timestamp", fmt.Sprintf("%v", resp.Timestamp)).Str("id", msgid).Msg("Message sent")
 
@@ -1614,7 +1619,7 @@ func (s *server) SendImage() http.HandlerFunc {
 		// Publish sent message event to RabbitMQ
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
-		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, msg, resp.Timestamp)
+		s.publishSentMessageEvent(token, userID, txtid, recipient, t.Phone, msgid, msg, resp.Timestamp)
 
 		log.Info().Str("timestamp", fmt.Sprintf("%v", resp.Timestamp)).Str("id", msgid).Msg("Message sent")
 		response := map[string]interface{}{"Details": "Sent", "Timestamp": resp.Timestamp.Unix(), "Id": msgid}
@@ -1778,7 +1783,7 @@ func (s *server) SendSticker() http.HandlerFunc {
 		// Publish sent message event to RabbitMQ
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
-		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, msg, resp.Timestamp)
+		s.publishSentMessageEvent(token, userID, txtid, recipient, t.Phone, msgid, msg, resp.Timestamp)
 
 		log.Info().Str("timestamp", fmt.Sprintf("%v", resp.Timestamp)).Str("id", msgid).Msg("Message sent")
 		response := map[string]interface{}{"Details": "Sent", "Timestamp": resp.Timestamp.Unix(), "Id": msgid}
@@ -1968,7 +1973,7 @@ func (s *server) SendVideo() http.HandlerFunc {
 		// Publish sent message event to RabbitMQ
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
-		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, msg, resp.Timestamp)
+		s.publishSentMessageEvent(token, userID, txtid, recipient, t.Phone, msgid, msg, resp.Timestamp)
 
 		log.Info().Str("timestamp", fmt.Sprintf("%v", resp.Timestamp)).Str("id", msgid).Msg("Message sent")
 		response := map[string]interface{}{"Details": "Sent", "Timestamp": resp.Timestamp.Unix(), "Id": msgid}
@@ -2090,7 +2095,7 @@ func (s *server) SendContact() http.HandlerFunc {
 		// Publish sent message event to RabbitMQ
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
-		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, msg, resp.Timestamp)
+		s.publishSentMessageEvent(token, userID, txtid, recipient, t.Phone, msgid, msg, resp.Timestamp)
 
 		log.Info().Str("timestamp", fmt.Sprintf("%v", resp.Timestamp)).Str("id", msgid).Msg("Message sent")
 		response := map[string]interface{}{"Details": "Sent", "Timestamp": resp.Timestamp.Unix(), "Id": msgid}
@@ -2214,7 +2219,7 @@ func (s *server) SendLocation() http.HandlerFunc {
 		// Publish sent message event to RabbitMQ
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
-		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, msg, resp.Timestamp)
+		s.publishSentMessageEvent(token, userID, txtid, recipient, t.Phone, msgid, msg, resp.Timestamp)
 
 		log.Info().Str("timestamp", fmt.Sprintf("%v", resp.Timestamp)).Str("id", msgid).Msg("Message sent")
 		response := map[string]interface{}{"Details": "Sent", "Timestamp": resp.Timestamp.Unix(), "Id": msgid}
@@ -2494,7 +2499,7 @@ func (s *server) SendButtons() http.HandlerFunc {
 		s.saveOutgoingMessageToHistory(txtid, recipient.String(), msgid, "buttons", body, "", resp.Timestamp, historyLimit)
 
 		token := r.Context().Value("userinfo").(Values).Get("Token")
-		s.publishSentMessageEvent(token, txtid, txtid, recipient, msgid, finalMsg, resp.Timestamp)
+		s.publishSentMessageEvent(token, txtid, txtid, recipient, t.Phone, msgid, finalMsg, resp.Timestamp)
 
 		responseJSON, _ := json.Marshal(map[string]interface{}{
 			"Details":   "Sent",
@@ -2784,7 +2789,7 @@ func (s *server) SendList() http.HandlerFunc {
 
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
-		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, finalMsg, resp.Timestamp)
+		s.publishSentMessageEvent(token, userID, txtid, recipient, req.Phone, msgid, finalMsg, resp.Timestamp)
 
 		// ── 10. Response ─────────────────────────────────────────────────────
 
@@ -2989,7 +2994,7 @@ func (s *server) SendMessage() http.HandlerFunc {
 		// Publish sent message event to RabbitMQ
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
-		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, msg, resp.Timestamp)
+		s.publishSentMessageEvent(token, userID, txtid, recipient, t.Phone, msgid, msg, resp.Timestamp)
 
 		log.Info().Str("timestamp", fmt.Sprintf("%v", resp.Timestamp)).Str("id", msgid).Msg("Message sent")
 		response := map[string]interface{}{"Details": "Sent", "Timestamp": resp.Timestamp.Unix(), "Id": msgid}
@@ -3098,7 +3103,7 @@ func (s *server) SendPoll() http.HandlerFunc {
 		// Publish sent message event to RabbitMQ
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
-		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, pollMessage, resp.Timestamp, "poll")
+		s.publishSentMessageEvent(token, userID, txtid, recipient, req.Group, msgid, pollMessage, resp.Timestamp, "poll")
 
 		log.Info().Str("timestamp", fmt.Sprintf("%v", resp.Timestamp)).Str("id", msgid).Msg("Poll sent")
 
@@ -3345,9 +3350,12 @@ func (s *server) RequestHistorySync() http.HandlerFunc {
 
 		// Override MessageInfo fields with query parameters if provided
 		if chatJIDStr := query.Get("chat_jid"); chatJIDStr != "" {
-			if chatJID, err := types.ParseJID(chatJIDStr); err == nil {
-				info.Chat = chatJID
+			chatJID, ok := parseJID(chatJIDStr)
+			if !ok {
+				s.Respond(w, r, http.StatusBadRequest, errors.New("invalid chat_jid"))
+				return
 			}
+			info.Chat = chatJID
 		}
 
 		if messageID := query.Get("oldest_msg_id"); messageID != "" {
@@ -3571,7 +3579,7 @@ func (s *server) SendTemplate() http.HandlerFunc {
 		// Publish sent message event to RabbitMQ
 		token := r.Context().Value("userinfo").(Values).Get("Token")
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
-		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, msg, resp.Timestamp)
+		s.publishSentMessageEvent(token, userID, txtid, recipient, t.Phone, msgid, msg, resp.Timestamp)
 
 		log.Info().Str("timestamp", fmt.Sprintf("%d", resp.Timestamp.Unix())).Str("id", msgid).Msg("Message sent")
 		response := map[string]interface{}{"Details": "Sent", "Timestamp": resp.Timestamp.Unix(), "Id": msgid}
@@ -3608,7 +3616,8 @@ func (s *server) CheckUser() http.HandlerFunc {
 
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -3626,7 +3635,15 @@ func (s *server) CheckUser() http.HandlerFunc {
 			return
 		}
 
-		resp, err := clientManager.GetWhatsmeowClient(txtid).IsOnWhatsApp(context.Background(), t.Phone)
+		for i, phone := range t.Phone {
+			number, ok := phoneOnlyInput(phone)
+			if !ok {
+				s.Respond(w, r, http.StatusBadRequest, fmt.Errorf("Phone[%d] must be a phone number", i))
+				return
+			}
+			t.Phone[i] = number
+		}
+		resp, err := client.IsOnWhatsApp(r.Context(), t.Phone)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("failed to check if users are on WhatsApp: %s", err)))
 			return
@@ -3682,7 +3699,11 @@ func parseUserInfoJID(raw string) (types.JID, bool) {
 	if !asciiDigits(local) {
 		return types.EmptyJID, false
 	}
-	return parseJID(value)
+	if !explicit {
+		return types.NewJID(local, types.DefaultUserServer), true
+	}
+	jid, err := types.ParseJID(strings.TrimPrefix(value, "+"))
+	return jid, err == nil
 }
 
 // Gets user information
@@ -3996,17 +4017,21 @@ func (s *server) updateUserBlocklist(action events.BlocklistChangeAction) http.H
 			return
 		}
 
-		jid, ok := parseJID(target)
+		jid, ok := parseDirectUser(target)
 		if !ok {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("could not parse Phone or JID"))
 			return
 		}
-		jid = normalizeBlocklistJID(jid)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 
-		blocklistJID, blocklist, err := updateBlocklistWithResolvedJID(ctx, client, jid, action)
+		// whatsmeow requires the store for phone lookup and optional
+		// enrichment when blocking a LID. An empty mapping is fine.
+		if (jid.Server == types.DefaultUserServer || action == events.BlocklistChangeActionBlock) && (client.Store == nil || client.Store.LIDs == nil) {
+			s.Respond(w, r, http.StatusInternalServerError, errors.New("LID store unavailable"))
+			return
+		}
+		blocklist, err := client.UpdateBlocklist(ctx, jid, action, "")
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("failed to update blocklist: %s", err)))
 			return
@@ -4021,12 +4046,9 @@ func (s *server) updateUserBlocklist(action events.BlocklistChangeAction) http.H
 
 		response := map[string]interface{}{
 			"Details":   details,
-			"JID":       blocklistJID.String(),
+			"JID":       jid.String(),
 			"Blocklist": blockedJIDs,
 			"DHash":     "",
-		}
-		if blocklistJID != jid {
-			response["RequestedJID"] = jid.String()
 		}
 		if blocklist != nil {
 			response["DHash"] = blocklist.DHash
@@ -4041,38 +4063,34 @@ func (s *server) updateUserBlocklist(action events.BlocklistChangeAction) http.H
 	}
 }
 
-func normalizeBlocklistJID(jid types.JID) types.JID {
+// Keep legacy phone formatting for phone-only operations. In particular,
+// never let pairing strip the suffix of a LID and dial its numeric part.
+func phoneOnlyInput(value string) (string, bool) {
+	if !strings.Contains(value, "@") {
+		return value, true
+	}
+	jid, ok := parseDirectUser(value)
+	if !ok || jid.Server != types.DefaultUserServer {
+		return "", false
+	}
+	return jid.User, true
+}
+
+// parseDirectUser accepts phone numbers and full account JIDs. Keep the
+// server explicit, even when the same digits exist in both namespaces.
+func parseDirectUser(value string) (types.JID, bool) {
+	jid, ok := parseUserInfoJID(value)
+	if !ok {
+		return types.EmptyJID, false
+	}
 	jid = jid.ToNonAD()
 	if jid.Server == types.LegacyUserServer {
 		jid.Server = types.DefaultUserServer
 	}
-	return jid
-}
-
-func updateBlocklistWithResolvedJID(ctx context.Context, client *whatsmeow.Client, jid types.JID, action events.BlocklistChangeAction) (types.JID, *types.Blocklist, error) {
-	blocklistJID, err := resolveBlocklistPNJID(ctx, client, jid)
-	if err != nil {
-		return jid, nil, err
+	if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer {
+		return types.EmptyJID, false
 	}
-
-	blocklist, err := client.UpdateBlocklist(ctx, blocklistJID, action, "")
-	return blocklistJID, blocklist, err
-}
-
-func resolveBlocklistPNJID(ctx context.Context, client *whatsmeow.Client, jid types.JID) (types.JID, error) {
-	jid = normalizeBlocklistJID(jid)
-	switch jid.Server {
-	case types.DefaultUserServer:
-		return jid, nil
-	case types.HiddenUserServer:
-		pn, err := getCachedPNForLID(ctx, client, jid)
-		if err != nil {
-			return types.JID{}, err
-		}
-		return normalizeBlocklistJID(pn), nil
-	default:
-		return types.JID{}, fmt.Errorf("unsupported blocklist JID server %q", jid.Server)
-	}
+	return jid, true
 }
 
 func getCachedPNForLID(ctx context.Context, client *whatsmeow.Client, jid types.JID) (types.JID, error) {
@@ -4293,9 +4311,12 @@ func (s *server) React() http.HandlerFunc {
 
 		var participantJID types.JID
 		if !fromMe && t.Participant != "" {
-			if pj, ok := parseJID(t.Participant); ok {
-				participantJID = pj
+			pj, ok := parseJID(t.Participant)
+			if !ok {
+				s.Respond(w, r, http.StatusBadRequest, errors.New("invalid Participant"))
+				return
 			}
+			participantJID = pj
 		}
 
 		key := &waCommon.MessageKey{
@@ -4499,10 +4520,10 @@ func (s *server) markReceipt(receiptType types.ReceiptType) http.HandlerFunc {
 
 	type markReadStruct struct {
 		Id          []string
-		Chat        types.JID // Legacy: Kept for backward compatibility
-		Sender      types.JID // Legacy: Kept for backward compatibility
-		ChatPhone   string    // New standardized field (prioritized)
-		SenderPhone string    // New standardized field (prioritized)
+		Chat        string // Legacy: Kept for backward compatibility
+		Sender      string // Legacy: Kept for backward compatibility
+		ChatPhone   string // New standardized field (prioritized)
+		SenderPhone string // New standardized field (prioritized)
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -4522,6 +4543,14 @@ func (s *server) markReceipt(receiptType types.ReceiptType) http.HandlerFunc {
 			return
 		}
 
+		// Parse legacy fields through the same path. types.ParseJID treats
+		// bare phone digits as a server name.
+		if t.ChatPhone == "" {
+			t.ChatPhone = t.Chat
+		}
+		if t.SenderPhone == "" {
+			t.SenderPhone = t.Sender
+		}
 		var jidChat types.JID
 
 		if len(t.ChatPhone) > 0 {
@@ -4531,8 +4560,6 @@ func (s *server) markReceipt(receiptType types.ReceiptType) http.HandlerFunc {
 				s.Respond(w, r, http.StatusBadRequest, errors.New("could not parse ChatPhone"))
 				return
 			}
-		} else if t.Chat.String() != "" {
-			jidChat = t.Chat
 		} else {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("missing ChatPhone in Payload"))
 			return
@@ -4547,8 +4574,6 @@ func (s *server) markReceipt(receiptType types.ReceiptType) http.HandlerFunc {
 				s.Respond(w, r, http.StatusBadRequest, errors.New("could not parse SenderPhone"))
 				return
 			}
-		} else if t.Sender.String() != "" {
-			jidSender = t.Sender
 		}
 
 		if len(t.Id) < 1 {
@@ -6653,7 +6678,7 @@ func resolveMessageRecipient(ctx context.Context, lidStore messageLIDStore, phon
 		return types.EmptyJID, fmt.Errorf("ambiguous bare identifier %q: it is mapped as both a PN and a LID; include @lid or @s.whatsapp.net", bareID)
 	}
 	if !pnForLID.IsEmpty() {
-		log.Debug().Str("input", phone).Str("recipient", lidCandidate.String()).Str("pn", pnForLID.String()).Msg("Resolved bare message recipient as LID")
+		log.Debug().Str("input", phone).Str("recipient", lidCandidate.String()).Msg("Resolved bare message recipient as LID")
 		return lidCandidate, nil
 	}
 	if !lidForPN.IsEmpty() {
@@ -7481,59 +7506,38 @@ func (s *server) RejectCall() http.HandlerFunc {
 	}
 }
 
-// GetUserLID retrieves the Local ID (LID) for a given JID/Phone Number
+// GetUserLID looks up a phone number. A LID is already resolved and
+// requires neither a reverse lookup nor confirmation that the account exists.
 func (s *server) GetUserLID() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		txtid := r.Context().Value("userinfo").(Values).Get("Id")
-
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(r.Context().Value("userinfo").(Values).Get("Id"))
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
-
-		// Get JID from URL parameter
-		vars := mux.Vars(r)
-		jidParam := vars["jid"]
-
-		if jidParam == "" {
-			s.Respond(w, r, http.StatusBadRequest, errors.New("missing jid parameter"))
-			return
-		}
-
-		// Parse the JID (phone number)
-		jid, ok := parseJID(jidParam)
+		jid, ok := parseDirectUser(mux.Vars(r)["jid"])
 		if !ok {
-			s.Respond(w, r, http.StatusBadRequest, errors.New("invalid jid format"))
+			s.Respond(w, r, http.StatusBadRequest, errors.New("expected a phone number or user JID"))
 			return
 		}
-
-		client := clientManager.GetWhatsmeowClient(txtid)
-
-		// Get the LID for this phone number from the store
-		lid, err := client.Store.LIDs.GetLIDForPN(context.Background(), jid)
-		if err != nil {
-			log.Error().Err(err).Str("jid", jidParam).Msg("Failed to get LID for phone number")
-			s.Respond(w, r, http.StatusNotFound, errors.New(fmt.Sprintf("LID not found for this number: %v", err)))
-			return
+		lid := jid
+		if lid.Server != types.HiddenUserServer {
+			if client.Store == nil || client.Store.LIDs == nil {
+				s.Respond(w, r, http.StatusInternalServerError, errors.New("LID store unavailable"))
+				return
+			}
+			var err error
+			lid, err = client.Store.LIDs.GetLIDForPN(r.Context(), lid)
+			if err != nil {
+				s.Respond(w, r, http.StatusInternalServerError, errors.New("LID lookup failed"))
+				return
+			}
+			if lid.IsEmpty() {
+				s.Respond(w, r, http.StatusNotFound, errors.New("LID not found for this number"))
+				return
+			}
 		}
-
-		if lid.IsEmpty() {
-			s.Respond(w, r, http.StatusNotFound, errors.New("LID not found for this number"))
-			return
-		}
-
-		// Return the LID
-		response := map[string]interface{}{
-			"jid": jid.String(),
-			"lid": lid.String(),
-		}
-
-		responseJson, err := json.Marshal(response)
-		if err != nil {
-			s.Respond(w, r, http.StatusInternalServerError, err)
-		} else {
-			s.Respond(w, r, http.StatusOK, string(responseJson))
-		}
+		s.respondWithJSON(w, http.StatusOK, map[string]any{"code": 200, "success": true, "data": map[string]string{"jid": jid.String(), "lid": lid.String()}})
 	}
 }
 
@@ -7688,14 +7692,14 @@ func (s *server) RequestUnavailableMessage() http.HandlerFunc {
 		}
 
 		// Parse JIDs
-		chatJID, err := types.ParseJID(t.Chat)
-		if err != nil {
+		chatJID, ok := parseJID(t.Chat)
+		if !ok {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("invalid Chat JID format"))
 			return
 		}
 
-		senderJID, err := types.ParseJID(t.Sender)
-		if err != nil {
+		senderJID, ok := parseJID(t.Sender)
+		if !ok {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("invalid Sender JID format"))
 			return
 		}
@@ -7767,8 +7771,8 @@ func (s *server) ArchiveChat() http.HandlerFunc {
 			return
 		}
 
-		chatJID, err := types.ParseJID(t.Jid)
-		if err != nil {
+		chatJID, ok := parseJID(t.Jid)
+		if !ok {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("invalid Chat JID format"))
 			return
 		}
@@ -7848,7 +7852,7 @@ func (s *server) getMessageType(msg *waE2E.Message) string {
 
 // publishSentMessageEvent creates and publishes a Message event for sent messages to RabbitMQ
 // messageTypeOverride is optional - if provided, it will be used instead of auto-detecting the type
-func (s *server) publishSentMessageEvent(token, userID, txtid string, recipient types.JID, msgid string, msg *waE2E.Message, timestamp time.Time, messageTypeOverride ...string) {
+func (s *server) publishSentMessageEvent(token, userID, txtid string, recipient types.JID, requested, msgid string, msg *waE2E.Message, timestamp time.Time, messageTypeOverride ...string) {
 	// Get the client to access store info
 	client := clientManager.GetWhatsmeowClient(txtid)
 	if client == nil {
@@ -7898,8 +7902,12 @@ func (s *server) publishSentMessageEvent(token, userID, txtid string, recipient 
 					recipientLID = lid
 				}
 			case types.HiddenUserServer:
-				if pn, err := client.Store.LIDs.GetPNForLID(ctx, recipient); err == nil && !pn.IsEmpty() {
-					recipientLID = pn
+				// The LID store is shared between devices. Include a phone
+				// only when the caller supplied that number for this send.
+				if pn, ok := parseDirectUser(requested); ok && pn.Server == types.DefaultUserServer {
+					if mapped, err := client.Store.LIDs.GetLIDForPN(ctx, pn); err == nil && mapped == recipient.ToNonAD() {
+						recipientLID = pn
+					}
 				}
 			}
 		}

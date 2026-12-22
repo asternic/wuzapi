@@ -215,7 +215,9 @@ func mergeMentionJIDs(explicit []string, text string) []string {
 		}
 	}
 	for _, jid := range extractMentionJIDs(text) {
-		if !seen[jid] {
+		// An explicit LID already addresses the visible @digits token.
+		// Never invent a second recipient with the same digits as a phone.
+		if !seen[jid] && !seen[strings.TrimSuffix(jid, "@s.whatsapp.net")+"@lid"] {
 			seen[jid] = true
 			out = append(out, jid)
 		}

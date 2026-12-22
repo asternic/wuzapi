@@ -268,7 +268,7 @@ func TestPublishSentMessageEventPopulatesRecipientAltForLID(t *testing.T) {
 		clientManager.DeleteHTTPClient(userID)
 	})
 
-	s.publishSentMessageEvent(token, userID, userID, recipLID, "lid-msg-1",
+	s.publishSentMessageEvent(token, userID, userID, recipLID, recipPN.User, "lid-msg-1",
 		&waE2E.Message{Conversation: proto.String("hi")}, time.Unix(1700000000, 0))
 
 	select {
@@ -282,6 +282,19 @@ func TestPublishSentMessageEventPopulatesRecipientAltForLID(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for sent message event")
+	}
+	// The same shared store can contain a number learned by another device.
+	// An explicit LID must not expose it in the synthetic send event.
+	s.publishSentMessageEvent(token, userID, userID, recipLID, recipLID.String(), "lid-msg-2",
+		&waE2E.Message{Conversation: proto.String("hi")}, time.Unix(1700000001, 0))
+	select {
+	case ev := <-eventsCh:
+		info := ev["event"].(map[string]interface{})["Info"].(map[string]interface{})
+		if info["Chat"] != recipLID.String() || (info["RecipientAlt"] != nil && info["RecipientAlt"] != "") {
+			t.Fatalf("unexpected LID event: %v", info)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for LID event")
 	}
 }
 
