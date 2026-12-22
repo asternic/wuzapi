@@ -152,38 +152,32 @@ func resolveBrazilianNumber(ctx context.Context, check onWhatsAppFunc, recipient
 		log.Warn().Err(err).Msg("Brazilian number check failed; sending to the number as given")
 		return recipient
 	}
-	// WhatsApp answers with the phone-number JID of the form that exists or,
-	// increasingly, with the account's LID (alongside PhoneNumber/Query).
-	// Prefer the form the caller sent, then the alternate form, then any
-	// unmatched valid account.
-	matchedByVariant := make(map[string]types.JID, len(variants))
-	distinct := make(map[types.JID]struct{})
-	var fallback types.JID
+	// A single account can serve both forms. With multiple accounts, each
+	// variant must identify exactly one JID, independent of response order.
+	matches := make(map[string]types.JID, len(variants))
+	var found types.JID
+	multiple := false
 	for _, r := range resp {
 		jid, ok := usableBrazilianJID(r)
 		if !ok {
 			continue
 		}
-		distinct[jid] = struct{}{}
-		if fallback.IsEmpty() {
-			fallback = jid
+		if found.IsEmpty() {
+			found = jid
+		} else if found != jid {
+			multiple = true
 		}
 		for _, v := range variants {
-			if _, exists := matchedByVariant[v]; !exists && matchBrazilianVariant(r, v) {
-				matchedByVariant[v] = jid
+			if !matchBrazilianVariant(r, v) {
+				continue
+			}
+			if prev, exists := matches[v]; exists && prev != jid {
+				// Keep conflicts marked even if a later record repeats a match.
+				matches[v] = types.EmptyJID
+			} else {
+				matches[v] = jid
 			}
 		}
-	}
-
-	var found types.JID
-	for _, v := range variants {
-		if jid, ok := matchedByVariant[v]; ok {
-			found = jid
-			break
-		}
-	}
-	if found.IsEmpty() {
-		found = fallback
 	}
 	if found.IsEmpty() {
 		log.Debug().Str("phone", recipient.User).Msg("Brazilian number not found on WhatsApp in either form; sending as given")
@@ -192,13 +186,19 @@ func resolveBrazilianNumber(ctx context.Context, check onWhatsAppFunc, recipient
 		}
 		return recipient
 	}
-	if len(distinct) <= 1 {
-		for _, v := range variants {
-			brNumberCache.Set(v, found.String(), cache.DefaultExpiration)
+	if multiple {
+		for v, jid := range matches {
+			if !jid.IsEmpty() {
+				brNumberCache.Set(v, jid.String(), cache.DefaultExpiration)
+			}
+		}
+		found = matches[recipient.User]
+		if found.IsEmpty() {
+			return recipient
 		}
 	} else {
-		for v, jid := range matchedByVariant {
-			brNumberCache.Set(v, jid.String(), cache.DefaultExpiration)
+		for _, v := range variants {
+			brNumberCache.Set(v, found.String(), cache.DefaultExpiration)
 		}
 	}
 	if found != recipient {

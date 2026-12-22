@@ -344,3 +344,51 @@ func TestDeleteAndReactValidateAndResolveRecipientFields(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveBrazilianNumberAmbiguousAccounts(t *testing.T) {
+	short := types.NewJID("551187654321", types.DefaultUserServer)
+	long := types.NewJID("5511987654321", types.DefaultUserServer)
+	a := types.NewJID("100000000000012", types.HiddenUserServer)
+	b := types.NewJID("100000000000013", types.HiddenUserServer)
+	for _, tc := range []struct {
+		name      string
+		requested types.JID
+		replies   []types.IsOnWhatsAppResponse
+	}{
+		{"only short identified", long, []types.IsOnWhatsAppResponse{
+			{JID: a, PhoneNumber: short, IsIn: true}, {JID: b, IsIn: true},
+		}},
+		{"only long identified", short, []types.IsOnWhatsAppResponse{
+			{JID: a, IsIn: true}, {JID: b, Query: "+" + long.User, IsIn: true},
+		}},
+		{"neither identified", long, []types.IsOnWhatsAppResponse{
+			{JID: b, IsIn: true}, {JID: a, IsIn: true},
+		}},
+		{"conflicting matches", short, []types.IsOnWhatsAppResponse{
+			{JID: a, PhoneNumber: short, IsIn: true}, {JID: b, Query: short.User, IsIn: true},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			brNumberCache.Flush()
+			t.Cleanup(brNumberCache.Flush)
+			check := func(context.Context, []string) ([]types.IsOnWhatsAppResponse, error) { return tc.replies, nil }
+			if got := resolveBrazilianNumber(context.Background(), check, tc.requested); got != tc.requested {
+				t.Errorf("ambiguous result resolved to %s, want original %s", got, tc.requested)
+			}
+			if _, ok := brNumberCache.Get(tc.requested.User); ok {
+				t.Error("ambiguous variant was cached")
+			}
+			// A subsequent unambiguous response must be usable immediately.
+			check = func(context.Context, []string) ([]types.IsOnWhatsAppResponse, error) {
+				return []types.IsOnWhatsAppResponse{{JID: a, PhoneNumber: short, IsIn: true}, {JID: b, PhoneNumber: long, IsIn: true}}, nil
+			}
+			want := a
+			if tc.requested == long {
+				want = b
+			}
+			if got := resolveBrazilianNumber(context.Background(), check, tc.requested); got != want {
+				t.Errorf("retry resolved to %s, want %s", got, want)
+			}
+		})
+	}
+}
