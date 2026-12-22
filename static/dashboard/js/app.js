@@ -1931,134 +1931,79 @@ async function saveHistoryConfig() {
 }
 
 // Proxy Configuration Functions
-async function loadProxyConfig() {
-  const token = getLocalStorageItem('token');
-  const myHeaders = new Headers();
-  myHeaders.append('token', token);
-  
-  try {
-    // Get user status to check proxy_config
-    const res = await fetch(baseUrl + "/session/status", {
-      method: "GET",
-      headers: myHeaders
-    });
-    
-    if (res.ok) {
-      const data = await res.json();
-      if (data.code === 200 && data.data && data.data.proxy_config) {
-        const proxyConfig = data.data.proxy_config;
-        const proxyUrl = proxyConfig.proxy_url || '';
-        const enabled = proxyConfig.enabled || false;
-        const webhookUseProxy = proxyConfig.webhook_use_proxy !== false;
-        
-        // Set checkbox state
-        $('#proxyEnabled').prop('checked', enabled);
-        $('#proxyEnabledToggle').checkbox(enabled ? 'set checked' : 'set unchecked');
-        
-        // Set proxy URL
-        $('#proxyUrl').val(proxyUrl);
+let proxyConfigLoaded = false;
+let hasExistingProxy = false;
 
-        $('#proxyWebhookUseProxy').prop('checked', webhookUseProxy);
-        $('#proxyWebhookUseProxyToggle').checkbox(webhookUseProxy ? 'set checked' : 'set unchecked');
-        
-        // Show/hide URL field based on enabled state
-        if (enabled) {
-          $('#proxyUrlField').addClass('show');
-          $('#proxyWebhookUseProxyField').addClass('show');
-        } else {
-          $('#proxyUrlField').removeClass('show');
-          $('#proxyWebhookUseProxyField').removeClass('show');
-        }
-      } else {
-        // No proxy config, set defaults
-        $('#proxyEnabled').prop('checked', false);
-        $('#proxyEnabledToggle').checkbox('set unchecked');
-        $('#proxyUrl').val('');
-        $('#proxyUrlField').removeClass('show');
-        $('#proxyWebhookUseProxy').prop('checked', true);
-        $('#proxyWebhookUseProxyToggle').checkbox('set checked');
-        $('#proxyWebhookUseProxyField').removeClass('show');
-      }
+async function loadProxyConfig() {
+  proxyConfigLoaded = false;
+  hasExistingProxy = false;
+  $('#saveProxyConfig').addClass('disabled');
+  $('#proxyUrl').val('').attr('placeholder', 'http://proxy.example.com:8080');
+  try {
+    const res = await fetch(baseUrl + '/session/status', {
+      headers: { token: getLocalStorageItem('token') }
+    });
+    const data = await res.json();
+    const config = data.data?.proxy_config;
+    if (!res.ok || !config) {
+      showError('Could not load proxy settings. Reopen the dialog to retry.');
+      return;
     }
+
+    hasExistingProxy = Boolean(config.enabled);
+    const useProxy = config.webhook_use_proxy !== false;
+    $('#proxyEnabled').prop('checked', hasExistingProxy);
+    $('#proxyEnabledToggle').checkbox(hasExistingProxy ? 'set checked' : 'set unchecked');
+    $('#proxyWebhookUseProxy').prop('checked', useProxy);
+    $('#proxyWebhookUseProxyToggle').checkbox(useProxy ? 'set checked' : 'set unchecked');
+    $('#proxyUrlField, #proxyWebhookUseProxyField').toggleClass('show', hasExistingProxy);
+    // The masked URL is a hint only. Never post it as a replacement.
+    if (hasExistingProxy) {
+      $('#proxyUrl').attr('placeholder', config.proxy_url);
+    }
+    proxyConfigLoaded = true;
+    $('#saveProxyConfig').removeClass('disabled');
   } catch (error) {
-    console.error('Error loading proxy config:', error);
+    showError('Could not load proxy settings. Reopen the dialog to retry.');
   }
 }
 
 async function saveProxyConfig() {
-  const token = getLocalStorageItem('token');
-  const myHeaders = new Headers();
-  myHeaders.append('token', token);
-  myHeaders.append('Content-Type', 'application/json');
-  
+  if (!proxyConfigLoaded) return;
   const enabled = $('#proxyEnabled').is(':checked');
   const proxyUrl = $('#proxyUrl').val().trim();
-  const webhookUseProxy = $('#proxyWebhookUseProxy').is(':checked');
-  
-  // If proxy is disabled, send disable request
-  if (!enabled) {
-    const config = {
-      enable: false,
-      proxy_url: '',
-      webhook_use_proxy: webhookUseProxy
-    };
-    
-    try {
-      const res = await fetch(baseUrl + "/session/proxy", {
-        method: "POST",
-        headers: myHeaders,
-        body: JSON.stringify(config)
-      });
-      
-      const data = await res.json();
-      if (data.success) {
-        showSuccess('Proxy disabled successfully');
-        $('#modalProxyConfig').modal('hide');
-      } else {
-        showError('Failed to disable proxy: ' + (data.error || 'Unknown error'));
-      }
-    } catch (error) {
-      showError('Error disabling proxy');
-      console.error('Error:', error);
-    }
-    return;
-  }
-  
-  // If enabled, validate proxy URL
-  if (!proxyUrl) {
-    showError('Proxy URL is required when proxy is enabled');
-    return;
-  }
-  
-  // Validate proxy URL has correct protocol
-  if (!proxyUrl.startsWith('http://') && !proxyUrl.startsWith('https://') && !proxyUrl.startsWith('socks5://')) {
-    showError('Proxy URL must start with http://, https://, or socks5://');
-    return;
-  }
-  
   const config = {
-    enable: true,
-    proxy_url: proxyUrl,
-    webhook_use_proxy: webhookUseProxy
+    enable: enabled,
+    webhook_use_proxy: $('#proxyWebhookUseProxy').is(':checked')
   };
-  
+  if (enabled && !proxyUrl && !hasExistingProxy) {
+    showError('Enter a proxy URL to enable the proxy.');
+    return;
+  }
+  if (enabled && proxyUrl) {
+    if (!proxyUrl.startsWith('http://') && !proxyUrl.startsWith('socks5://')) {
+      showError('Proxy URL must start with http:// or socks5://');
+      return;
+    }
+    config.proxy_url = proxyUrl;
+  }
+
   try {
-    const res = await fetch(baseUrl + "/session/proxy", {
-      method: "POST",
-      headers: myHeaders,
+    const res = await fetch(baseUrl + '/session/proxy', {
+      method: 'POST',
+      headers: { token: getLocalStorageItem('token'), 'Content-Type': 'application/json' },
       body: JSON.stringify(config)
     });
-    
     const data = await res.json();
     if (data.success) {
-      showSuccess('Proxy configuration saved successfully');
+      $('#proxyUrl').val('');
+      showSuccess(enabled ? 'Proxy configuration saved successfully' : 'Proxy disabled successfully');
       $('#modalProxyConfig').modal('hide');
     } else {
       showError('Failed to save proxy configuration: ' + (data.error || 'Unknown error'));
     }
   } catch (error) {
     showError('Error saving proxy configuration');
-    console.error('Error:', error);
   }
 }
 

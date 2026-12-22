@@ -1032,7 +1032,9 @@ paths:
       summary: Set Proxy Configuration
       description: |
         Sets or disables the proxy configuration for the user.
-        Provide a JSON payload with "proxy_url" (e.g. "http://host:port" or "socks5://user:pass@host:port") and "enable" (boolean).
+        Disconnect first. With enable=true, omit proxy_url to keep the current credentials and pool assignment.
+        A new URL replaces the proxy. With enable=false the proxy and pool assignment are cleared.
+        Passwords in responses are masked as xxxxx. A stale masked URL is rejected.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1053,7 +1055,6 @@ paths:
                   description: Whether webhook deliveries use the configured proxy. When omitted, the existing per-user value is preserved.
                   example: true
               required:
-                - proxy_url
                 - enable
       responses:
         "200":
@@ -1068,7 +1069,7 @@ paths:
                     example: Proxy configured successfully
                   ProxyURL:
                     type: string
-                    example: socks5://user:pass@host:port
+                    example: socks5://user:xxxxx@host:1080
                   webhook_use_proxy:
                     type: boolean
                     example: true
@@ -2030,6 +2031,8 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
+        422:
+          description: Automatic conversion rejected the input format or could not convert the media.
   /chat/send/document:
     post:
       tags:
@@ -2074,6 +2077,8 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
+        422:
+          description: Automatic conversion rejected the input format or could not convert the media.
   /chat/send/sticker:
     post:
       tags:
@@ -3804,7 +3809,8 @@ definitions:
           pathStyle:
             type: boolean
             example: true
-            description: "Enable path style for the user, default is false"
+            default: true
+            description: "Use path-style addressing for new users."
           publicURL:
             type: string
             example: "https://s3.amazonaws.com"
@@ -3812,11 +3818,13 @@ definitions:
           mediaDelivery:
             type: string
             example: "both"
-            description: "Media delivery type for the user, default is both"
+            default: base64
+            description: "An omitted or empty delivery mode defaults to base64 when creating a user."
           retentionDays:
             type: integer
             example: 30
-            description: "Retention days for the user, default is 30"
+            default: 30
+            description: "Retention in days for new users. Set to 0 for no expiration."
       history:
         type: integer
         example: 0

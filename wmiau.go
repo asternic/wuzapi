@@ -15,6 +15,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -115,6 +116,7 @@ type MyClient struct {
 	s              *server
 	// Repairs app state collections that fail to sync; nil in tests that build MyClient by hand.
 	appStateRecovery *appStateRecovery
+	historySource    atomic.Pointer[historySyncSource]
 }
 
 // safeGo runs fn in a new goroutine with a defer recover so a panic inside
@@ -250,23 +252,23 @@ func ensureS3ClientForUser(userID string) {
 }
 
 func sendToGlobalWebHook(jsonData []byte, token string, userID string) {
-	jsonDataStr := string(jsonData)
-
-	instance_name := ""
-	userinfo, found := userinfocache.Get(token)
-	if found {
-		instance_name = userinfo.(Values).Get("Name")
+	instanceName := ""
+	if userinfo, found := userinfocache.Get(token); found {
+		instanceName = userinfo.(Values).Get("Name")
 	}
+	sendToGlobalWebHookWithClient(clientManager.GetHTTPClient(userID), jsonData, userID, instanceName)
+}
 
+func sendToGlobalWebHookWithClient(client *resty.Client, jsonData []byte, userID string, instanceName string) {
 	if *globalWebhook != "" {
 		log.Info().Msg("Calling global webhook")
 		// Add extra information for the global webhook
 		globalData := map[string]string{
-			"jsonData":     jsonDataStr,
+			"jsonData":     string(jsonData),
 			"userID":       userID,
-			"instanceName": instance_name,
+			"instanceName": instanceName,
 		}
-		callHookWithHmac(*globalWebhook, globalData, userID, globalHMACKeyEncrypted)
+		postHookWithHmac(client, *globalWebhook, globalData, userID, globalHMACKeyEncrypted)
 	}
 }
 
@@ -420,10 +422,14 @@ func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path 
 		return
 	}
 
-	// Get HMAC key for this user
+	// Get HMAC key and instance name for this user synchronously before any
+	// goroutine dispatch or session teardown can clear cache/HTTP client.
 	var encryptedHmacKey []byte
+	instanceName := ""
 	if userinfo, found := userinfocache.Get(mycli.token); found {
-		encryptedB64 := userinfo.(Values).Get("HmacKeyEncrypted")
+		vals := userinfo.(Values)
+		instanceName = vals.Get("Name")
+		encryptedB64 := vals.Get("HmacKeyEncrypted")
 		if encryptedB64 != "" {
 			var err error
 			encryptedHmacKey, err = base64.StdEncoding.DecodeString(encryptedB64)
@@ -435,8 +441,12 @@ func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path 
 
 	sendToUserWebHookWithHmac(webhookurl, path, jsonData, mycli.userID, mycli.token, encryptedHmacKey)
 
-	// Get global webhook if configured
-	safeGo("sendToGlobalWebHook", func() { sendToGlobalWebHook(jsonData, mycli.token, mycli.userID) })
+	// Capture HTTP client synchronously so terminal events (LoggedOut/QRTimeout)
+	// still reach the global webhook if session teardown removes the client.
+	httpClient := clientManager.GetHTTPClient(mycli.userID)
+	safeGo("sendToGlobalWebHook", func() {
+		sendToGlobalWebHookWithClient(httpClient, jsonData, mycli.userID, instanceName)
+	})
 
 	// API sends already publish the legacy Message event in
 	// publishSentMessageEvent. SendMessage adds webhook/stdio delivery only.
@@ -699,11 +709,6 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		}
 	}()
 
-	// Now we can use the client with the manager
-	clientManager.SetWhatsmeowClient(userID, client)
-
-	s.configureHistorySyncClient(client, userID)
-
 	mycli := MyClient{
 		WAClient:       client,
 		eventHandlerID: 1,
@@ -712,6 +717,10 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		db:             s.db,
 		s:              s,
 	}
+	// Install the history source before publishing the client to other goroutines.
+	mycli.initHistorySource(deviceStore)
+	clientManager.SetWhatsmeowClient(userID, client)
+	s.configureHistorySyncClient(client, userID)
 	mycli.appStateRecovery = newAppStateRecovery(userID, client)
 	mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
 
@@ -738,7 +747,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 	var proxyURL string
 	webhookUseProxy := *globalWebhookUseProxy
 	err = s.db.QueryRow(
-		"SELECT proxy_url, COALESCE(webhook_use_proxy, true) FROM users WHERE id=$1",
+		"SELECT COALESCE(proxy_url, ''), COALESCE(webhook_use_proxy, true) FROM users WHERE id=$1",
 		userID,
 	).Scan(&proxyURL, &webhookUseProxy)
 	if err != nil && err != sql.ErrNoRows {
@@ -1002,7 +1011,6 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			}
 		}
 	case *events.PairSuccess:
-		applyContactPrivacy(mycli.WAClient.Store, contactStoreSkipped())
 		log.Info().Str("userid", mycli.userID).Str("ID", evt.ID.String()).Str("BusinessName", evt.BusinessName).Str("Platform", evt.Platform).Msg("QR Pair Success")
 		jidStr := evt.ID.ToNonAD().String()
 		if mycli.WAClient.Store != nil && mycli.WAClient.Store.ID != nil {
@@ -1386,15 +1394,21 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "HistorySync"
 		dowebhook = 1
 
-		if disappearing != nil && evt.Data != nil {
-			// The account is read now, not in the goroutine: a sync that outlives a
-			// re-pairing must still write under the account it came from.
-			go disappearing.learnFromHistorySync(mycli.userID, ownAccountJID(mycli.WAClient), lidAliasesFor(mycli.WAClient), evt.Data)
+		// Use one immutable snapshot for both workers. Device.Delete can
+		// clear ID and replace Contacts even during event dispatch.
+		var source historySyncSource
+		if current := mycli.historySource.Load(); current != nil {
+			source = *current
+		}
+		if timers := disappearing; timers != nil && evt.Data != nil && source.owner != "" {
+			safeGo("disappearing-history-sync", func() {
+				timers.learnFromHistorySync(mycli.userID, source.owner, source.aliases, evt.Data)
+			})
 		}
 
-		// Save HistorySync messages to message_history table
 		if evt.Data != nil && evt.Data.Conversations != nil {
-			go func() {
+			accountOwnerJID, contactsStore := source.owner, source.contacts
+			safeGo("history-sync-save", func() {
 
 				// Local retention does not control HistorySync webhook delivery.
 				// Avoid processing disabled/deleted users; each insert rechecks the
@@ -1409,12 +1423,6 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				}
 				if limit <= 0 {
 					return
-				}
-
-				// Get the account owner's JID for messages sent by the instance
-				accountOwnerJID := ""
-				if mycli.WAClient.Store != nil && mycli.WAClient.Store.ID != nil {
-					accountOwnerJID = mycli.WAClient.Store.ID.ToNonAD().String()
 				}
 
 				savedCount := 0
@@ -1614,11 +1622,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 						// Try to get PushName from store if available
 						pushName := ""
-						if !isFromMe && senderJIDForInfo.User != "" {
-							if mycli.WAClient != nil && mycli.WAClient.Store != nil {
-								if contact, err := mycli.WAClient.Store.Contacts.GetContact(context.Background(), senderJIDForInfo); err == nil {
-									pushName = contact.PushName
-								}
+						if !isFromMe && senderJIDForInfo.User != "" && contactsStore != nil {
+							if contact, err := contactsStore.GetContact(context.Background(), senderJIDForInfo); err == nil {
+								pushName = contact.PushName
 							}
 						}
 
@@ -1698,7 +1704,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 						Int("savedCount", savedCount).
 						Msg("Saved HistorySync messages to message_history")
 				}
-			}()
+			})
 		}
 
 	case *events.AppState:
