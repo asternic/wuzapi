@@ -140,9 +140,11 @@ func safeGo(name string, fn func()) {
 
 // PendingPasskeyState holds the state of an in-progress passkey pairing.
 type PendingPasskeyState struct {
-	Request   *events.PairPasskeyRequest
-	Client    *whatsmeow.Client
-	CreatedAt time.Time
+	Request      *events.PairPasskeyRequest
+	Confirmation *events.PairPasskeyConfirmation
+	Client       *whatsmeow.Client
+	CreatedAt    time.Time
+	confirming   bool // guarded by pendingPasskeyMu
 }
 
 // passkeyStateTTL is how long a pending passkey request lives before being
@@ -182,23 +184,38 @@ func storePendingPasskey(userID string, state *PendingPasskeyState) {
 	pendingPasskeyMu.Unlock()
 }
 
-func getAndConsumePendingPasskey(userID string) *PendingPasskeyState {
+// A request body or a WhatsApp round trip can outlive its pairing attempt.
+func consumePendingPasskey(userID string, expected *PendingPasskeyState) bool {
 	pendingPasskeyMu.Lock()
-	state, ok := pendingPasskeyRequests[userID]
-	if ok {
-		delete(pendingPasskeyRequests, userID)
+	defer pendingPasskeyMu.Unlock()
+	if expected == nil || pendingPasskeyRequests[userID] != expected {
+		return false
 	}
-	pendingPasskeyMu.Unlock()
-	if !ok {
-		return nil
-	}
-	return state
+	delete(pendingPasskeyRequests, userID)
+	return true
 }
 
-func deletePendingPasskey(userID string) {
+func beginPasskeyConfirmation(userID string, state *PendingPasskeyState) bool {
 	pendingPasskeyMu.Lock()
-	delete(pendingPasskeyRequests, userID)
-	pendingPasskeyMu.Unlock()
+	defer pendingPasskeyMu.Unlock()
+	if state == nil || state.Confirmation == nil || state.Client == nil || pendingPasskeyRequests[userID] != state || state.confirming {
+		return false
+	}
+	state.confirming = true
+	return true
+}
+
+func endPasskeyConfirmation(userID string, state *PendingPasskeyState, success bool) {
+	pendingPasskeyMu.Lock()
+	defer pendingPasskeyMu.Unlock()
+	if pendingPasskeyRequests[userID] != state {
+		return
+	}
+	if success {
+		delete(pendingPasskeyRequests, userID)
+	} else {
+		state.confirming = false
+	}
 }
 
 // deletePendingPasskeyForClient drops the user's pending passkey request if it
@@ -840,6 +857,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					signalKill(userID)
 				} else if evt.Event == "success" {
 					paired = true
+					deletePendingPasskeyForClient(userID, client)
 					log.Info().Msg("QR pairing ok!")
 					// Clear QR code after pairing
 					sqlStmt := `UPDATE users SET qrcode='', connected=1 WHERE id=$1`
@@ -849,42 +867,10 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					} else {
 						updateCachedQRCode(token, "")
 					}
-				} else if evt.Event == "passkey-request" {
-					if evt.PasskeyRequest != nil {
-						storePendingPasskey(userID, &PendingPasskeyState{
-							Request: evt.PasskeyRequest,
-							Client:  client,
-						})
-						postmap := make(map[string]interface{})
-						postmap["event"] = "passkey-request"
-						postmap["type"] = "PasskeyRequest"
-						postmap["publicKey"] = evt.PasskeyRequest.PublicKey
-						sendEventWithWebHook(&mycli, postmap, "")
-						log.Info().Msg("Passkey request received, sent to frontend")
-					}
-				} else if evt.Event == "passkey-confirmation" {
-					if evt.PasskeyConfirmation != nil {
-						if evt.PasskeyConfirmation.SkipHandoffUX {
-							log.Info().Msg("Passkey confirmation: SkipHandoffUX=true, auto-confirming")
-							go func() {
-								ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-								defer cancel()
-								if err := client.SendPasskeyConfirmation(ctx); err != nil {
-									log.Error().Err(err).Msg("Failed to auto-confirm passkey")
-								} else {
-									log.Info().Msg("Auto-confirmed passkey successfully")
-								}
-							}()
-						} else {
-							postmap := make(map[string]interface{})
-							postmap["event"] = "passkey-confirmation"
-							postmap["type"] = "PasskeyConfirmation"
-							postmap["code"] = evt.PasskeyConfirmation.Code
-							postmap["skipHandoffUX"] = evt.PasskeyConfirmation.SkipHandoffUX
-							sendEventWithWebHook(&mycli, postmap, "")
-							log.Info().Msg("Passkey confirmation code sent to frontend")
-						}
-					}
+				} else if evt.Event == "passkey-request" || evt.Event == "passkey-confirmation" {
+					// Handled once in myEventHandler to avoid duplicate webhooks and state races.
+					// whatsmeow's GetQRChannel already auto-confirms when SkipHandoffUX is true.
+					log.Debug().Str("event", evt.Event).Msg("Passkey QR channel event received")
 				} else if evt.Event == "error" {
 					log.Error().Str("event", evt.Event).Interface("error", evt.Error).Msg("QR channel error")
 					postmap := make(map[string]interface{})
@@ -1969,16 +1955,31 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "PasskeyRequest"
 		postmap["publicKey"] = evt.PublicKey
 		dowebhook = 1
-		log.Info().Msg("Passkey request received (event handler)")
+		log.Info().Msg("Passkey request received")
 	case *events.PairPasskeyConfirmation:
+		if evt.SkipHandoffUX {
+			// whatsmeow's GetQRChannel automatically confirms when SkipHandoffUX is true.
+			deletePendingPasskeyForClient(mycli.userID, mycli.WAClient)
+			log.Info().Msg("Passkey confirmation: SkipHandoffUX=true, handled automatically by whatsmeow")
+			return
+		}
+		storePendingPasskey(mycli.userID, &PendingPasskeyState{
+			Confirmation: evt,
+			Client:       mycli.WAClient,
+		})
 		postmap["type"] = "PasskeyConfirmation"
 		postmap["code"] = evt.Code
 		postmap["skipHandoffUX"] = evt.SkipHandoffUX
 		dowebhook = 1
 		log.Info().Bool("skipHandoffUX", evt.SkipHandoffUX).Msg("Passkey confirmation received")
 	case *events.PairPasskeyError:
+		if !evt.Continuation {
+			deletePendingPasskeyForClient(mycli.userID, mycli.WAClient)
+		}
 		postmap["type"] = "PairPasskeyError"
-		postmap["error"] = evt.Error.Error()
+		if evt.Error != nil {
+			postmap["error"] = evt.Error.Error()
+		}
 		postmap["continuation"] = evt.Continuation
 		dowebhook = 1
 		log.Warn().Err(evt.Error).Bool("continuation", evt.Continuation).Msg("Passkey pairing error")

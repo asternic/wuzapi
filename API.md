@@ -737,6 +737,17 @@ linked devices.
 
 ---
 
+## Passkey pairing
+
+Use the session token for all three endpoints. Treat the challenge, response and confirmation code as private pairing data.
+
+1. Read `GET /session/passkey-status`. When `passkeyPending` is true, use `publicKey` for the WebAuthn request.
+2. Send the authenticator result in the `response` field of `POST /session/passkey-response`. A successful response starts the next phase. Wait for WhatsApp before confirming.
+3. Poll `GET /session/passkey-status` or wait for the `PasskeyConfirmation` webhook. If `loggedIn` becomes true without a code, pairing completed automatically.
+4. When status includes `confirmationCode`, show it to the user. Only after the user verifies the match on their phone, call `POST /session/passkey-confirm` with that value in the JSON field `code`. Existing clients can still omit the body. A stale code or an out-of-phase call returns HTTP 400. Wait for `loggedIn` to become true.
+
+During manual confirmation, `passkeyPending` is false and `GET /session/status` reports `passkeyConfirmationPending`. Do not repeat the WebAuthn response.
+
 ## Gets QR code  
 
 Retrieves QR code, session must be connected to Whatsapp servers and logged in must be false in order for the QR code to be generated. The generated code

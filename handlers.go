@@ -811,7 +811,7 @@ func (s *server) passkeyResponseHandler(send func(context.Context, *whatsmeow.Cl
 	return func(w http.ResponseWriter, r *http.Request) {
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		state := getAndConsumePendingPasskey(txtid)
+		state := peekPendingPasskey(txtid)
 		if state == nil || state.Request == nil {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("no pending passkey request"))
 			return
@@ -821,20 +821,22 @@ func (s *server) passkeyResponseHandler(send func(context.Context, *whatsmeow.Cl
 		var t passkeyResponseStruct
 		err := decoder.Decode(&t)
 		if err != nil {
-			storePendingPasskey(txtid, state) // put it back so user can retry
 			s.Respond(w, r, http.StatusBadRequest, errors.New("could not decode Payload"))
 			return
 		}
 
 		if t.Response == nil {
-			storePendingPasskey(txtid, state) // put it back
 			s.Respond(w, r, http.StatusBadRequest, errors.New("missing response in Payload"))
 			return
 		}
 
 		if state.Client == nil {
-			storePendingPasskey(txtid, state) // put it back
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("passkey client unavailable"))
+			return
+		}
+
+		if !consumePendingPasskey(txtid, state) {
+			s.Respond(w, r, http.StatusBadRequest, errors.New("passkey request is no longer pending"))
 			return
 		}
 
@@ -854,9 +856,6 @@ func (s *server) passkeyResponseHandler(send func(context.Context, *whatsmeow.Cl
 }
 
 // PasskeyConfirm confirms the passkey pairing code was shown to the user.
-// Unlike PasskeyResponse, this uses peek (non-consuming read) because the
-// confirmation step does not require exclusive ownership of the state — the
-// state is only removed after a successful SendPasskeyConfirmation call.
 func (s *server) PasskeyConfirm() http.HandlerFunc {
 	return s.passkeyConfirmHandler(func(ctx context.Context, client *whatsmeow.Client) error {
 		return client.SendPasskeyConfirmation(ctx)
@@ -868,7 +867,18 @@ func (s *server) passkeyConfirmHandler(send func(context.Context, *whatsmeow.Cli
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
 		state := peekPendingPasskey(txtid)
-		if state == nil || state.Client == nil {
+		// Bodyless requests remain valid for existing webhook clients. The
+		// dashboard binds its approval to the exact code shown to the user.
+		var payload struct {
+			Code *string `json:"code"`
+		}
+		if r.ContentLength != 0 && json.NewDecoder(r.Body).Decode(&payload) != nil {
+			s.Respond(w, r, http.StatusBadRequest, errors.New("invalid confirmation payload"))
+			return
+		}
+		if state == nil || state.Confirmation == nil ||
+			(payload.Code != nil && *payload.Code != state.Confirmation.Code) ||
+			!beginPasskeyConfirmation(txtid, state) {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("no pending passkey confirmation"))
 			return
 		}
@@ -877,14 +887,12 @@ func (s *server) passkeyConfirmHandler(send func(context.Context, *whatsmeow.Cli
 		defer cancel()
 
 		err := send(ctx, state.Client)
+		endPasskeyConfirmation(txtid, state, err == nil)
 		if err != nil {
 			log.Error().Err(err).Str("userID", txtid).Msg("Failed to send passkey confirmation")
 			s.Respond(w, r, http.StatusInternalServerError, err)
 			return
 		}
-
-		// Now consume the state — the confirmation was sent successfully.
-		deletePendingPasskey(txtid)
 
 		log.Info().Str("userID", txtid).Msg("Passkey confirmation sent successfully")
 		s.Respond(w, r, http.StatusOK, `{"status":"passkey_confirmed"}`)
@@ -896,6 +904,7 @@ func (s *server) GetPasskeyStatus() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
+		w.Header().Set("Cache-Control", "no-store")
 		pk := peekPendingPasskey(txtid)
 		response := map[string]interface{}{
 			"passkeyPending": pk != nil && pk.Request != nil,
@@ -905,6 +914,11 @@ func (s *server) GetPasskeyStatus() http.HandlerFunc {
 			response["publicKey"] = pk.Request.PublicKey
 		}
 
+		client := clientManager.GetWhatsmeowClient(txtid)
+		response["loggedIn"] = client != nil && client.IsLoggedIn()
+		if pk != nil && pk.Confirmation != nil {
+			response["confirmationCode"] = pk.Confirmation.Code
+		}
 		responseJson, err := json.Marshal(response)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, err)
@@ -1007,7 +1021,8 @@ func (s *server) GetStatus() http.HandlerFunc {
 
 		passkeyPending := false
 		var publicKey interface{} = nil
-		if pk := peekPendingPasskey(txtid); pk != nil && pk.Request != nil {
+		pk := peekPendingPasskey(txtid)
+		if pk != nil && pk.Request != nil {
 			passkeyPending = true
 			publicKey = pk.Request.PublicKey
 		}
@@ -1032,6 +1047,7 @@ func (s *server) GetStatus() http.HandlerFunc {
 			"s3_config":            s3Config,
 			"hmac_configured":      hmacConfigured,
 		}
+		response["passkeyConfirmationPending"] = pk != nil && pk.Confirmation != nil
 		addStartupPending(response, txtid)
 		responseJson, err := json.Marshal(response)
 		if err != nil {
