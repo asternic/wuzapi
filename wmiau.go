@@ -119,6 +119,7 @@ type MyClient struct {
 	// Repairs app state collections that fail to sync; nil in tests that build MyClient by hand.
 	appStateRecovery *appStateRecovery
 	historySource    atomic.Pointer[historySyncSource]
+	observedPhones   sessionPhones
 }
 
 func (mycli *MyClient) getToken() string {
@@ -1020,6 +1021,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			}
 		}
 	case *events.PairSuccess:
+		mycli.observedPhones.clear()
 		log.Info().Str("userid", mycli.userID).Str("ID", evt.ID.String()).Str("BusinessName", evt.BusinessName).Str("Platform", evt.Platform).Msg("QR Pair Success")
 		jidStr := evt.ID.ToNonAD().String()
 		if mycli.WAClient.Store != nil && mycli.WAClient.Store.ID != nil {
@@ -1053,6 +1055,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		dowebhook = 1
 		log.Info().Msg("Received StreamReplaced event")
 	case *events.Message:
+		mycli.observedPhones.observe(evt.Info.MessageSource)
 
 		var s3Config struct {
 			Enabled       string `db:"s3_enabled"`
@@ -1720,6 +1723,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	case *events.AppState:
 		log.Info().Str("index", fmt.Sprintf("%+v", evt.Index)).Str("actionValue", fmt.Sprintf("%+v", evt.SyncActionValue)).Msg("App state event received")
 	case *events.LoggedOut:
+		mycli.observedPhones.clear()
 		postmap["type"] = "LoggedOut"
 		dowebhook = 1
 		log.Info().Str("reason", evt.Reason.String()).Msg("Logged out")
