@@ -256,7 +256,7 @@ func TestGlobalAndMediaWebhooksDeliverAfterClientTeardown(t *testing.T) {
 		t.Fatal("global webhook dropped after immediate HTTP client teardown")
 	}
 
-	// 2. Media event: delete HTTP client immediately after sendMediaEvent returns.
+	// 2. Media event: delete HTTP client immediately after sendEventWithWebHook returns.
 	store, err := newMediaStore(t.TempDir(), 1)
 	if err != nil {
 		t.Fatalf("newMediaStore: %v", err)
@@ -273,10 +273,10 @@ func TestGlobalAndMediaWebhooksDeliverAfterClientTeardown(t *testing.T) {
 	_ = f.refresh()
 
 	clientManager.SetHTTPClient(userID, resty.New())
-	sendMediaEvent(mycli, map[string]interface{}{
+	sendEventWithWebHook(mycli, map[string]interface{}{
 		"type":   "Message",
 		"base64": f,
-	}, userSrv.URL)
+	}, "")
 	clientManager.DeleteHTTPClient(userID)
 
 	// Drain the earlier LoggedOut user webhook hit first if queued, then expect the media payload.
