@@ -16,6 +16,8 @@ import (
 const socketRecoveryGrace = 2 * time.Second
 const socketRecoveryCooldown = time.Minute
 
+var socketRecoveryDialTimeout = 30 * time.Second
+
 // Kept small so recovery can be exercised without a live WhatsApp connection.
 type recoverableSocket interface {
 	IsConnected() bool
@@ -108,8 +110,16 @@ func (r *socketRecovery) reconnect(userID string) {
 	log.Warn().Str("userID", userID).Msg("Recovering session after closed socket send error")
 	// ConnectContext clears a stale closed socket under whatsmeow's socket lock.
 	// If normal auto-reconnect wins the race, ErrAlreadyConnected is harmless.
-	// Use the session lifetime, never the failed HTTP request's context.
-	err := r.client.ConnectContext(r.ctx)
+	// Bound each attempt so logout/delete waiting on operation.Lock cannot hang
+	// indefinitely on a wedged dial, while still deriving from the session lifetime.
+	// Whatsmeow keeps this context for reads, keepalives and automatic
+	// reconnects. Disarm the timer on success and let the session cancel it.
+	attemptCtx, cancelAttempt := context.WithCancel(r.ctx)
+	timer := time.AfterFunc(socketRecoveryDialTimeout, cancelAttempt)
+	err := r.client.ConnectContext(attemptCtx)
+	if !timer.Stop() || err != nil {
+		cancelAttempt()
+	}
 	if err != nil && !errors.Is(err, whatsmeow.ErrAlreadyConnected) {
 		if r.active() {
 			log.Warn().Str("userID", userID).Err(err).Msg("Socket recovery connection attempt failed")

@@ -396,15 +396,21 @@ func TestRabbitShutdownServerModes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			previousCtx, previousStop := startupConnectCtx, stopStartupConnect
+			startupConnectCtx, stopStartupConnect = context.WithCancel(context.Background())
+			defer func() { stopStartupConnect(); startupConnectCtx, stopStartupConnect = previousCtx, previousStop }()
 			previous := defaultMediaStore
 			defaultMediaStore = store
 			defer func() { defaultMediaStore = previous }()
 			owner := make(chan struct{})
 			replaceRabbitOwner(owner, "test")
-			conn := &fakeRabbitCloseable{}
+			conn := &stalledRabbitConnection{deadline: make(chan time.Time, 1), release: make(chan struct{})}
+			close(conn.release)
 			installRabbitConnection(owner, conn, &amqp091.Channel{})
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			// A spent HTTP budget must not skip or truncate RabbitMQ shutdown.
+			ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 			defer cancel()
+			started := time.Now()
 			if err := shutdownServer(ctx, tc.srv); err != nil {
 				t.Fatal(err)
 			}
@@ -412,6 +418,17 @@ func TestRabbitShutdownServerModes(t *testing.T) {
 			case <-owner:
 			default:
 				t.Fatal("watcher left running")
+			}
+			if startupConnectCtx.Err() == nil {
+				t.Fatal("startup still enabled")
+			}
+			select {
+			case deadline := <-conn.deadline:
+				if !deadline.After(started) || deadline.After(time.Now().Add(rabbitCloseTimeout)) {
+					t.Fatal("RabbitMQ did not get a fresh bounded deadline")
+				}
+			default:
+				t.Fatal("connection close skipped")
 			}
 			if !conn.IsClosed() || rabbitIsEnabled() {
 				t.Fatal("RabbitMQ not shut down")

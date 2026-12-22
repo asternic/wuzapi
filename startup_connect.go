@@ -50,10 +50,8 @@ const (
 	startupConnectMaxGap     = 24 * time.Hour
 )
 
-// startupConnectCtx ends when the process starts to stop (the HTTP signal handler calls
-// stopStartupConnect). The loop checks it before it waits and again right before it starts a
-// session, which narrows the window but cannot close it: a session that prepareClientStart has
-// already reserved is not undone, and the process then exits within the shutdown timeout anyway.
+// Shutdown cancels staged starts and prevents in-flight attempts from
+// registering a new session after the shutdown snapshot.
 var startupConnectCtx, stopStartupConnect = context.WithCancel(context.Background())
 
 type startupConnectSettings struct {
