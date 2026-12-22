@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -763,7 +764,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 			log.Info().Str("userid", userID).Bool("webhook_use_proxy", webhookUseProxy).Msg("Configuring proxy")
 
 			if parsed.Scheme == "socks5" || parsed.Scheme == "socks5h" {
-				dialer, derr := proxy.FromURL(parsed, nil)
+				dialer, derr := proxy.FromURL(parsed, &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second})
 				if derr != nil {
 					log.Warn().Str("userid", userID).Msg("Failed to build SOCKS proxy dialer, skipping proxy setup")
 				} else {

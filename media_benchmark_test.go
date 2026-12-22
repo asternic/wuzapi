@@ -144,12 +144,12 @@ func BenchmarkMediaWebhook(b *testing.B) {
 				b.SetBytes(event.Size)
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					rabbitMu.Lock()
+					rabbitPublishMu.Lock()
 					data, err := os.ReadFile(event.Path)
 					if err == nil {
 						_, err = io.Discard.Write(data)
 					}
-					rabbitMu.Unlock()
+					rabbitPublishMu.Unlock()
 					if err != nil {
 						b.Fatal(err)
 					}

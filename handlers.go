@@ -323,6 +323,8 @@ func (s *server) Disconnect() http.HandlerFunc {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("could not update users table"))
 			return
 		}
+		release := reserveDisconnect(txtid)
+		defer release()
 		// Read the reservation after synchronizing with an in-progress startup.
 		_, running := getKillChannel(txtid)
 		client := clientManager.GetWhatsmeowClient(txtid)
@@ -331,8 +333,14 @@ func (s *server) Disconnect() http.HandlerFunc {
 			return
 		}
 		if running || waiting || (client != nil && client.IsConnected()) {
-			clientManager.stopSocketRecovery(txtid, false)
-			//if clientManager.GetWhatsmeowClient(txtid).IsLoggedIn() == true {
+			// Finish all client operations before the database write. A delayed
+			// response must never look up and stop a replacement by user ID.
+			clientManager.DeleteWhatsmeowClient(txtid)
+			if running {
+				signalKill(txtid)
+			} else {
+				clientManager.stopSocketRecovery(txtid, true)
+			}
 			log.Info().Str("jid", jid).Msg("Disconnection successfull")
 			// Preserve event subscriptions by default; pass ?clear=true to also
 			// reset them on disconnect (issue #305).
@@ -346,15 +354,12 @@ func (s *server) Disconnect() http.HandlerFunc {
 			} else {
 				log.Info().Str("txtid", txtid).Bool("clearedEvents", clearEvents).Msg("Update DB on disconnection")
 				if clearEvents {
-					updateCachedUserInfo(token, map[string]string{"Events": ""})
+					updateOwnedUserInfo(token, txtid, map[string]string{"Events": ""})
 				}
 			}
 
 			response := map[string]interface{}{"Details": "Disconnected"}
 			responseJson, err := json.Marshal(response)
-
-			clientManager.DeleteWhatsmeowClient(txtid)
-			signalKill(txtid)
 
 			if err != nil {
 				s.Respond(w, r, http.StatusInternalServerError, err)
@@ -654,13 +659,13 @@ func (s *server) Logout() http.HandlerFunc {
 		jid := r.Context().Value("userinfo").(Values).Get("Jid")
 
 		client := clientManager.GetWhatsmeowClient(txtid)
-		clientManager.stopSocketRecovery(txtid, false)
 		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		} else {
 			if client.IsLoggedIn() == true &&
 				client.IsConnected() == true {
+				clientManager.stopSocketRecovery(txtid, false)
 				err := client.Logout(context.Background())
 				if err != nil {
 					log.Error().Str("jid", jid).Msg("Could not perform logout")
