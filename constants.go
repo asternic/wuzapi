@@ -27,6 +27,7 @@ var supportedEventTypes = []string{
 	"LoggedOut",
 	"ClientOutdated",
 	"TemporaryBan",
+	"AccountReachoutTimelock",
 	"StreamError",
 	"StreamReplaced",
 	"PairSuccess",

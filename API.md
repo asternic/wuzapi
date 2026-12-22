@@ -149,9 +149,14 @@ All deletion endpoints require the admin token in the `Authorization` header.
 
 | Endpoint | Behavior |
 | --- | --- |
-| `DELETE /admin/users/{id}` | Deletes only the user database row. Does not coordinate session shutdown or clean up history, files or device credentials. |
+| `DELETE /admin/users/{id}` | Removes the user, disappearing-chat settings and cached credentials. Preserves message history, files and device credentials. Does not stop the session. |
 | `DELETE /admin/users/{id}/full` | Stops the session, attempts remote logout, safely deletes its identified device credentials, and removes the user, history, memory state and local/S3 files. |
 | `DELETE /admin/users/{id}/preserve-devices` | Stops the session and removes the user, history, memory state and local/S3 files, preserving all WhatsApp device credentials without remote logout. |
+
+A missing user returns `404` and leaves retained history and settings intact.
+For `/full` and `/preserve-devices`, an S3 cleanup failure after deletion returns
+`200` with `success: true` and a message in `data.warning` (`result.warning` in stdio).
+Some S3 objects may require manual cleanup.
 
 ### Full deletion and ambiguous devices
 
@@ -779,7 +784,9 @@ The following _user_ endpoints are used to gather information about Whatsapp use
 
 ## Gets user details
 
-Gets information for users on Whatsapp
+The `Phone` array accepts numbers with an optional leading `+` and explicit user
+JIDs such as `12345@s.whatsapp.net` and `12345@lid`. An invalid entry rejects
+the entire request with `400` before any lookup.
 
 Endpoint: _/user/info_
 
