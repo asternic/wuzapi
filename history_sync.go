@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/rs/zerolog/log"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waWa6"
+	"go.mau.fi/whatsmeow/store"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -69,5 +71,44 @@ func configurePairingHistory(payload *waWa6.ClientPayload, days int) error {
 		return fmt.Errorf("encode pairing device properties: %w", err)
 	}
 	payload.DevicePairingData.DeviceProps = encoded
+	return nil
+}
+
+// historySyncSource belongs to one session, never to a reusable user ID.
+type historySyncSource struct {
+	owner    string
+	contacts store.ContactStore
+	aliases  chatAliases
+}
+
+func (c *MyClient) initHistorySource(device *store.Device) {
+	if device.ID != nil {
+		c.captureHistorySource(device)
+	} else if device.Container != nil {
+		// On first pairing, SQLStore installs the stores and replaces Container
+		// during PutDevice. Capture after privacy filtering, before Save returns
+		// and the reconnect can dispatch history (even before PairSuccess).
+		device.Container = historyPairingContainer{DeviceContainer: device.Container, capture: c.captureHistorySource}
+	}
+}
+
+func (c *MyClient) captureHistorySource(device *store.Device) {
+	c.historySource.Store(&historySyncSource{
+		owner:    canonicalStoreJID(device),
+		contacts: device.Contacts,
+		aliases:  lidAliasesForStore(device.LIDs),
+	})
+}
+
+type historyPairingContainer struct {
+	store.DeviceContainer
+	capture func(*store.Device)
+}
+
+func (c historyPairingContainer) PutDevice(ctx context.Context, device *store.Device) error {
+	if err := c.DeviceContainer.PutDevice(ctx, device); err != nil {
+		return err
+	}
+	c.capture(device)
 	return nil
 }
