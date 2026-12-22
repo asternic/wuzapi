@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
@@ -645,4 +646,69 @@ func TestDisappearingNoLIDLookupForMessagesWithoutTimerInfo(t *testing.T) {
 	if lookups == 0 {
 		t.Fatal("a message with a timer did not resolve the chat")
 	}
+}
+
+func TestDisappearingStoreSQLiteAndPostgres(t *testing.T) {
+	historyDrivers(t, func(t *testing.T, db *sqlx.DB) {
+		if err := initializeSchema(db); err != nil {
+			t.Fatal(err)
+		}
+		addTestUsers(t, db, "u1")
+		s := newDisappearingStore(db)
+		chat := jid(t, dmChat)
+
+		if !s.learn("u1", acctA, chat.String(), 86400, 100) {
+			t.Fatal("initial learn failed")
+		}
+		if v, ok := s.lookup("u1", acctA, chat, nil); !ok || v.expiration != 86400 || v.setAt != 100 {
+			t.Fatalf("after initial learn: %+v ok=%v", v, ok)
+		}
+
+		// Newer timer replaces older.
+		if !s.learn("u1", acctA, chat.String(), 604800, 200) {
+			t.Fatal("newer learn failed")
+		}
+		if v, ok := s.lookup("u1", acctA, chat, nil); !ok || v.expiration != 604800 || v.setAt != 200 {
+			t.Fatalf("after newer learn: %+v ok=%v", v, ok)
+		}
+
+		// Stale timer is ignored.
+		if s.learn("u1", acctA, chat.String(), 86400, 150) {
+			t.Fatal("stale learn should not overwrite")
+		}
+
+		// Equal-timestamp disable wins over enable.
+		if !s.learn("u1", acctA, chat.String(), 0, 200) {
+			t.Fatal("equal-timestamp disable failed")
+		}
+		if _, ok := s.lookup("u1", acctA, chat, nil); ok {
+			t.Fatal("expected chat timer to be disabled")
+		}
+		// Equal-timestamp re-enable loses to disable.
+		if s.learn("u1", acctA, chat.String(), 86400, 200) {
+			t.Fatal("equal-timestamp enable should not override disable")
+		}
+
+		// Unknown user or mismatched account JID is not stored.
+		if s.learn("missing", acctA, chat.String(), 86400, 300) {
+			t.Fatal("missing user should not store timer")
+		}
+		if s.learn("u1", acctB, chat.String(), 86400, 300) {
+			t.Fatal("mismatched users.jid should not store timer")
+		}
+
+		// Values beyond signed 32-bit INTEGER must be rejected safely instead of overflowing PostgreSQL int4.
+		if s.learn("u1", acctA, chat.String(), uint32(math.MaxInt32)+1, 400) {
+			t.Fatal("expiration > math.MaxInt32 should be rejected")
+		}
+
+		// Clear removes timers for the user.
+		if !s.learn("u1", acctA, chat.String(), 86400, 500) {
+			t.Fatal("re-enable with newer timestamp failed")
+		}
+		clearDisappearingChats(db, "u1")
+		if _, ok := s.lookup("u1", acctA, chat, nil); ok {
+			t.Fatal("clearDisappearingChats did not clear timer")
+		}
+	})
 }

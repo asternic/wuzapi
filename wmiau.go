@@ -15,6 +15,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -110,11 +111,59 @@ type MyClient struct {
 	WAClient       *whatsmeow.Client
 	eventHandlerID uint32
 	userID         string
-	token          string
-	db             *sqlx.DB
-	s              *server
+	// Protected by sessionTokenLock(userID) after registration.
+	token string
+	db    *sqlx.DB
+	s     *server
 	// Repairs app state collections that fail to sync; nil in tests that build MyClient by hand.
 	appStateRecovery *appStateRecovery
+	historySource    atomic.Pointer[historySyncSource]
+}
+
+func (mycli *MyClient) getToken() string {
+	mu := sessionTokenLock(mycli.userID)
+	mu.RLock()
+	defer mu.RUnlock()
+	return mycli.token
+}
+
+// Startup may have spent time resolving a device since authentication.
+// Read the committed credential and publish the client as one operation.
+func (s *server) registerLiveClient(ctx context.Context, c *MyClient) error {
+	mu := sessionTokenLock(c.userID)
+	mu.Lock()
+	defer mu.Unlock()
+	if err := s.db.GetContext(ctx, &c.token, "SELECT token FROM users WHERE id=$1", c.userID); err != nil {
+		return err
+	}
+	clientManager.SetMyClient(c.userID, c)
+	return nil
+}
+
+func (mycli *MyClient) currentUserInfo() (Values, bool) {
+	mu := sessionTokenLock(mycli.userID)
+	mu.RLock()
+	defer mu.RUnlock()
+	tok := mycli.token
+	if tok == "" || mycli.userID == "" {
+		return Values{}, false
+	}
+	var info Values
+	var found bool
+	if cached, ok := userinfocache.Get(tok); ok {
+		info, found = cached.(Values)
+	} else if mycli.s != nil && mycli.s.db != nil {
+		var err error
+		info, found, err = mycli.s.cachedUserInfo(context.Background(), tok)
+		if err != nil {
+			log.Warn().Err(err).Str("userID", mycli.userID).Msg("Cannot load session settings")
+			return Values{}, false
+		}
+	}
+	if !found || info.Get("Id") != mycli.userID {
+		return Values{}, false
+	}
+	return info, true
 }
 
 // safeGo runs fn in a new goroutine with a defer recover so a panic inside
@@ -138,9 +187,11 @@ func safeGo(name string, fn func()) {
 
 // PendingPasskeyState holds the state of an in-progress passkey pairing.
 type PendingPasskeyState struct {
-	Request   *events.PairPasskeyRequest
-	Client    *whatsmeow.Client
-	CreatedAt time.Time
+	Request      *events.PairPasskeyRequest
+	Confirmation *events.PairPasskeyConfirmation
+	Client       *whatsmeow.Client
+	CreatedAt    time.Time
+	confirming   bool // guarded by pendingPasskeyMu
 }
 
 // passkeyStateTTL is how long a pending passkey request lives before being
@@ -180,23 +231,38 @@ func storePendingPasskey(userID string, state *PendingPasskeyState) {
 	pendingPasskeyMu.Unlock()
 }
 
-func getAndConsumePendingPasskey(userID string) *PendingPasskeyState {
+// A request body or a WhatsApp round trip can outlive its pairing attempt.
+func consumePendingPasskey(userID string, expected *PendingPasskeyState) bool {
 	pendingPasskeyMu.Lock()
-	state, ok := pendingPasskeyRequests[userID]
-	if ok {
-		delete(pendingPasskeyRequests, userID)
+	defer pendingPasskeyMu.Unlock()
+	if expected == nil || pendingPasskeyRequests[userID] != expected {
+		return false
 	}
-	pendingPasskeyMu.Unlock()
-	if !ok {
-		return nil
-	}
-	return state
+	delete(pendingPasskeyRequests, userID)
+	return true
 }
 
-func deletePendingPasskey(userID string) {
+func beginPasskeyConfirmation(userID string, state *PendingPasskeyState) bool {
 	pendingPasskeyMu.Lock()
-	delete(pendingPasskeyRequests, userID)
-	pendingPasskeyMu.Unlock()
+	defer pendingPasskeyMu.Unlock()
+	if state == nil || state.Confirmation == nil || state.Client == nil || pendingPasskeyRequests[userID] != state || state.confirming {
+		return false
+	}
+	state.confirming = true
+	return true
+}
+
+func endPasskeyConfirmation(userID string, state *PendingPasskeyState, success bool) {
+	pendingPasskeyMu.Lock()
+	defer pendingPasskeyMu.Unlock()
+	if pendingPasskeyRequests[userID] != state {
+		return
+	}
+	if success {
+		delete(pendingPasskeyRequests, userID)
+	} else {
+		state.confirming = false
+	}
 }
 
 // deletePendingPasskeyForClient drops the user's pending passkey request if it
@@ -232,42 +298,24 @@ func ensureS3ClientForUser(userID string) {
 	GetS3Manager().EnsureClientFromDB(userID)
 }
 
-func sendToGlobalWebHook(jsonData []byte, token string, userID string) {
-	jsonDataStr := string(jsonData)
-
-	instance_name := ""
-	userinfo, found := userinfocache.Get(token)
-	if found {
-		instance_name = userinfo.(Values).Get("Name")
-	}
-
+func sendToGlobalWebHookWithClient(client *resty.Client, jsonData []byte, userID string, instanceName string) {
 	if *globalWebhook != "" {
 		log.Info().Msg("Calling global webhook")
 		// Add extra information for the global webhook
 		globalData := map[string]string{
-			"jsonData":     jsonDataStr,
+			"jsonData":     string(jsonData),
 			"userID":       userID,
-			"instanceName": instance_name,
+			"instanceName": instanceName,
 		}
-		callHookWithHmac(*globalWebhook, globalData, userID, globalHMACKeyEncrypted)
+		postHookWithHmac(client, *globalWebhook, globalData, userID, globalHMACKeyEncrypted)
 	}
 }
 
-func sendToUserWebHook(webhookurl string, path string, jsonData []byte, userID string, token string) {
-	sendToUserWebHookWithHmac(webhookurl, path, jsonData, userID, token, nil)
-}
-
-func sendToUserWebHookWithHmac(webhookurl string, path string, jsonData []byte, userID string, token string, encryptedHmacKey []byte) {
-
-	instance_name := ""
-	userinfo, found := userinfocache.Get(token)
-	if found {
-		instance_name = userinfo.(Values).Get("Name")
-	}
+func sendToUserWebHookWithHmac(webhookurl string, path string, jsonData []byte, userID string, instanceName string, encryptedHmacKey []byte) {
 	data := map[string]string{
 		"jsonData":     string(jsonData),
 		"userID":       userID,
-		"instanceName": instance_name,
+		"instanceName": instanceName,
 	}
 
 	// Pairing events can contain QR data and passkey codes. Log metadata only.
@@ -298,20 +346,7 @@ func sendToUserWebHookWithHmac(webhookurl string, path string, jsonData []byte, 
 	}
 }
 
-func updateAndGetUserSubscriptions(mycli *MyClient) ([]string, error) {
-	// Get updated events from cache/database
-	currentEvents := ""
-	userinfo2, found2 := userinfocache.Get(mycli.token)
-	if found2 {
-		currentEvents = userinfo2.(Values).Get("Events")
-	} else {
-		// If not in cache, get from database
-		if err := mycli.db.Get(&currentEvents, "SELECT events FROM users WHERE id=$1", mycli.userID); err != nil {
-			log.Warn().Err(err).Str("userID", mycli.userID).Msg("Could not get events from DB")
-			return nil, err // Propagate the error
-		}
-	}
-
+func userSubscriptions(currentEvents string) []string {
 	// Update client subscriptions if changed
 	eventarray := strings.Split(currentEvents, ",")
 	var subscribedEvents []string
@@ -326,18 +361,7 @@ func updateAndGetUserSubscriptions(mycli *MyClient) ([]string, error) {
 		}
 	}
 
-	return subscribedEvents, nil
-}
-
-func getUserWebhookUrl(token string) string {
-	webhookurl := ""
-	myuserinfo, found := userinfocache.Get(token)
-	if !found {
-		log.Warn().Msg("Could not call webhook as there is no user for this token")
-	} else {
-		webhookurl = myuserinfo.(Values).Get("Webhook")
-	}
-	return webhookurl
+	return subscribedEvents
 }
 
 // pollVoteEvent builds the PollVote webhook event for a vote received in a
@@ -358,13 +382,16 @@ func pollVoteEvent(info *types.MessageInfo, pollVote map[string]interface{}) map
 }
 
 func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path string) {
-	webhookurl := getUserWebhookUrl(mycli.token)
-
-	// Get updated events from cache/database
-	subscribedEvents, err := updateAndGetUserSubscriptions(mycli)
-	if err != nil {
+	// Cached Values are immutable. Retain one version through serialization
+	// and asynchronous delivery, even if the user rotates credentials.
+	info, ok := mycli.currentUserInfo()
+	if !ok {
+		log.Warn().Str("userID", mycli.userID).Msg("Could not call webhook without matching session settings")
 		return
 	}
+	webhookurl := info.Get("Webhook")
+	instance := info.Get("Name")
+	subscribedEvents := userSubscriptions(info.Get("Events"))
 
 	eventType, ok := postmap["type"].(string)
 	if !ok {
@@ -392,7 +419,7 @@ func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path 
 	}
 
 	if _, ok := postmap["base64"].(*mediaFile); ok {
-		sendMediaEvent(mycli, postmap, webhookurl)
+		sendMediaEvent(mycli, postmap, info)
 		return
 	}
 
@@ -403,28 +430,25 @@ func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path 
 		return
 	}
 
-	// Get HMAC key for this user
-	var encryptedHmacKey []byte
-	if userinfo, found := userinfocache.Get(mycli.token); found {
-		encryptedB64 := userinfo.(Values).Get("HmacKeyEncrypted")
-		if encryptedB64 != "" {
-			var err error
-			encryptedHmacKey, err = base64.StdEncoding.DecodeString(encryptedB64)
-			if err != nil {
-				log.Error().Err(err).Msg("Failed to decode HMAC key from cache")
-			}
-		}
+	encryptedHmacKey, err := base64.StdEncoding.DecodeString(info.Get("HmacKeyEncrypted"))
+	if err != nil {
+		log.Error().Err(err).Msg("Failed to decode HMAC key from cache")
+		return
 	}
+	sendToUserWebHookWithHmac(webhookurl, path, jsonData, mycli.userID, instance, encryptedHmacKey)
 
-	sendToUserWebHookWithHmac(webhookurl, path, jsonData, mycli.userID, mycli.token, encryptedHmacKey)
-
-	// Get global webhook if configured
-	safeGo("sendToGlobalWebHook", func() { sendToGlobalWebHook(jsonData, mycli.token, mycli.userID) })
+	// Capture HTTP client synchronously so terminal events (LoggedOut/QRTimeout)
+	// still reach the global webhook if session teardown removes the client.
+	httpClient := clientManager.GetHTTPClient(mycli.userID)
+	safeGo("sendToGlobalWebHook", func() {
+		sendToGlobalWebHookWithClient(httpClient, jsonData, mycli.userID, instance)
+	})
 
 	// API sends already publish the legacy Message event in
 	// publishSentMessageEvent. SendMessage adds webhook/stdio delivery only.
 	if eventType != "SendMessage" {
-		safeGo("sendToGlobalRabbit", func() { publishEventToRabbit(jsonData, mycli.token, mycli.userID) })
+		publish := publishEventToRabbit
+		safeGo("sendToGlobalRabbit", func() { publish(jsonData, instance, mycli.userID) })
 	}
 }
 
@@ -563,7 +587,7 @@ func (s *server) syncUserJID(userID, token, oldJID, newJID string) {
 		return
 	}
 	if token != "" {
-		updateCachedUserInfo(token, map[string]string{"Jid": newJID})
+		updateOwnedUserInfo(token, userID, map[string]string{"Jid": newJID})
 	}
 	log.Info().Str("user_id", userID).Str("old_jid", oldJID).Str("resolved_jid", newJID).Msg("Synced user jid from whatsmeow store")
 }
@@ -669,6 +693,10 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 	defer func() {
 		cancel()
 		client.Disconnect()
+		currentToken := token
+		if live := clientManager.GetMyClient(userID); live != nil {
+			currentToken = live.getToken()
+		}
 		clientManager.DeleteWhatsmeowClient(userID)
 		clientManager.DeleteMyClient(userID)
 		clientManager.DeleteHTTPClient(userID)
@@ -678,14 +706,9 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		if err := s.clearSessionQRCode(userID); err != nil {
 			log.Error().Err(err).Msg("failed to clear QR code on session shutdown")
 		} else {
-			updateCachedQRCode(token, "")
+			updateCachedQRCode(currentToken, userID, "")
 		}
 	}()
-
-	// Now we can use the client with the manager
-	clientManager.SetWhatsmeowClient(userID, client)
-
-	s.configureHistorySyncClient(client, userID)
 
 	mycli := MyClient{
 		WAClient:       client,
@@ -695,11 +718,16 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		db:             s.db,
 		s:              s,
 	}
+	// Install the history source before publishing the client to other goroutines.
+	mycli.initHistorySource(deviceStore)
+	clientManager.SetWhatsmeowClient(userID, client)
+	s.configureHistorySyncClient(client, userID)
 	mycli.appStateRecovery = newAppStateRecovery(userID, client)
+	if err := s.registerLiveClient(ctx, &mycli); err != nil {
+		log.Error().Err(err).Str("userID", userID).Msg("Cannot register live session")
+		return
+	}
 	mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
-
-	// Store the MyClient in clientManager
-	clientManager.SetMyClient(userID, &mycli)
 
 	// Webhook HTTP client for outgoing webhook deliveries.
 	webhookClient := resty.New()
@@ -721,7 +749,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 	var proxyURL string
 	webhookUseProxy := *globalWebhookUseProxy
 	err = s.db.QueryRow(
-		"SELECT proxy_url, COALESCE(webhook_use_proxy, true) FROM users WHERE id=$1",
+		"SELECT COALESCE(proxy_url, ''), COALESCE(webhook_use_proxy, true) FROM users WHERE id=$1",
 		userID,
 	).Scan(&proxyURL, &webhookUseProxy)
 	if err != nil && err != sql.ErrNoRows {
@@ -800,7 +828,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					_, err := s.db.Exec(sqlStmt, base64qrcode, userID)
 					if err != nil {
 						log.Error().Err(err).Msg(sqlStmt)
-					} else if updateCachedQRCode(token, base64qrcode) {
+					} else if updateCachedQRCode(mycli.getToken(), userID, base64qrcode) {
 						log.Info().Msg("update cache userinfo with qr code")
 					}
 
@@ -825,12 +853,13 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					if err != nil {
 						log.Error().Err(err).Msg(sqlStmt)
 					} else {
-						updateCachedQRCode(token, "")
+						updateCachedQRCode(mycli.getToken(), userID, "")
 					}
 					log.Warn().Msg("QR timeout killing channel")
 					signalKill(userID)
 				} else if evt.Event == "success" {
 					paired = true
+					deletePendingPasskeyForClient(userID, client)
 					log.Info().Msg("QR pairing ok!")
 					// Clear QR code after pairing
 					sqlStmt := `UPDATE users SET qrcode='', connected=1 WHERE id=$1`
@@ -838,44 +867,12 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 					if err != nil {
 						log.Error().Err(err).Msg(sqlStmt)
 					} else {
-						updateCachedQRCode(token, "")
+						updateCachedQRCode(mycli.getToken(), userID, "")
 					}
-				} else if evt.Event == "passkey-request" {
-					if evt.PasskeyRequest != nil {
-						storePendingPasskey(userID, &PendingPasskeyState{
-							Request: evt.PasskeyRequest,
-							Client:  client,
-						})
-						postmap := make(map[string]interface{})
-						postmap["event"] = "passkey-request"
-						postmap["type"] = "PasskeyRequest"
-						postmap["publicKey"] = evt.PasskeyRequest.PublicKey
-						sendEventWithWebHook(&mycli, postmap, "")
-						log.Info().Msg("Passkey request received, sent to frontend")
-					}
-				} else if evt.Event == "passkey-confirmation" {
-					if evt.PasskeyConfirmation != nil {
-						if evt.PasskeyConfirmation.SkipHandoffUX {
-							log.Info().Msg("Passkey confirmation: SkipHandoffUX=true, auto-confirming")
-							go func() {
-								ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-								defer cancel()
-								if err := client.SendPasskeyConfirmation(ctx); err != nil {
-									log.Error().Err(err).Msg("Failed to auto-confirm passkey")
-								} else {
-									log.Info().Msg("Auto-confirmed passkey successfully")
-								}
-							}()
-						} else {
-							postmap := make(map[string]interface{})
-							postmap["event"] = "passkey-confirmation"
-							postmap["type"] = "PasskeyConfirmation"
-							postmap["code"] = evt.PasskeyConfirmation.Code
-							postmap["skipHandoffUX"] = evt.PasskeyConfirmation.SkipHandoffUX
-							sendEventWithWebHook(&mycli, postmap, "")
-							log.Info().Msg("Passkey confirmation code sent to frontend")
-						}
-					}
+				} else if evt.Event == "passkey-request" || evt.Event == "passkey-confirmation" {
+					// Handled once in myEventHandler to avoid duplicate webhooks and state races.
+					// whatsmeow's GetQRChannel already auto-confirms when SkipHandoffUX is true.
+					log.Debug().Str("event", evt.Event).Msg("Passkey QR channel event received")
 				} else if evt.Event == "error" {
 					log.Error().Str("event", evt.Event).Interface("error", evt.Error).Msg("QR channel error")
 					postmap := make(map[string]interface{})
@@ -947,8 +944,8 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 // updateCachedQRCode updates only the Qrcode field on the latest cached
 // userinfo entry for token so QR refreshes, timeouts, and pairing completion do
 // not overwrite concurrent updates (such as Jid from PairSuccess or Webhook/Events).
-func updateCachedQRCode(token, qrCode string) bool {
-	return updateCachedUserInfo(token, map[string]string{"Qrcode": qrCode})
+func updateCachedQRCode(token, userID, qrCode string) bool {
+	return updateOwnedUserInfo(token, userID, map[string]string{"Qrcode": qrCode})
 }
 
 func (mycli *MyClient) sendAutomaticPresence() {
@@ -1012,11 +1009,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			if _, err := mycli.db.Exec(query, connectedJID, mycli.WAClient.Store.ID.String(), mycli.userID); err != nil {
 				log.Warn().Err(err).Str("user_id", mycli.userID).Msg("Failed to persist JID on connect")
 			} else {
-				updateCachedUserInfo(mycli.token, map[string]string{"Jid": connectedJID})
+				updateOwnedUserInfo(mycli.getToken(), mycli.userID, map[string]string{"Jid": connectedJID})
 			}
 		}
 	case *events.PairSuccess:
-		applyContactPrivacy(mycli.WAClient.Store, contactStoreSkipped())
 		log.Info().Str("userid", mycli.userID).Str("ID", evt.ID.String()).Str("BusinessName", evt.BusinessName).Str("Platform", evt.Platform).Msg("QR Pair Success")
 		jidStr := evt.ID.ToNonAD().String()
 		if mycli.WAClient.Store != nil && mycli.WAClient.Store.ID != nil {
@@ -1035,13 +1031,13 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "PairSuccess"
 		dowebhook = 1
 
-		myuserinfo, found := userinfocache.Get(mycli.token)
+		myuserinfo, found := mycli.currentUserInfo()
 		if !found {
 			log.Warn().Msg("No user info cached on pairing?")
 		} else {
-			txtid = myuserinfo.(Values).Get("Id")
-			token := myuserinfo.(Values).Get("Token")
-			updateCachedUserInfo(token, map[string]string{"Jid": jidStr})
+			txtid = myuserinfo.Get("Id")
+			token := myuserinfo.Get("Token")
+			updateOwnedUserInfo(token, mycli.userID, map[string]string{"Jid": jidStr})
 			log.Info().Str("jid", jidStr).Str("userid", txtid).Msg("User information set")
 		}
 
@@ -1059,7 +1055,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		if disappearing != nil {
 			disappearing.learnFromMessage(mycli.userID, ownAccountJID(mycli.WAClient), evt.Info.Chat, lidAliasesFor(mycli.WAClient), evt.Message, evt.Info.Timestamp)
 		}
-		myuserinfo, found := userinfocache.Get(mycli.token)
+		myuserinfo, found := mycli.currentUserInfo()
 		if !found {
 			err := mycli.db.Get(&s3Config, loadUserS3DeliverySQL, txtid)
 			if err != nil {
@@ -1068,8 +1064,8 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				s3Config.MediaDelivery = "base64"
 			}
 		} else {
-			s3Config.Enabled = myuserinfo.(Values).Get("S3Enabled")
-			s3Config.MediaDelivery = myuserinfo.(Values).Get("MediaDelivery")
+			s3Config.Enabled = myuserinfo.Get("S3Enabled")
+			s3Config.MediaDelivery = myuserinfo.Get("MediaDelivery")
 		}
 
 		// Lazy init S3 client if needed (handles reconnect-after-restart when connectOnStartup skipped this user)
@@ -1215,9 +1211,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		// Save message to history regardless of skipMedia setting
 		// Get user's history setting from cache
 		var historyLimit int
-		userinfo, found := userinfocache.Get(mycli.token)
+		userinfo, found := mycli.currentUserInfo()
 		if found {
-			historyStr := userinfo.(Values).Get("History")
+			historyStr := userinfo.Get("History")
 			historyLimit, _ = strconv.Atoi(historyStr)
 		} else {
 			log.Warn().Str("userID", mycli.userID).Msg("User info not found in cache, skipping history")
@@ -1400,15 +1396,21 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "HistorySync"
 		dowebhook = 1
 
-		if disappearing != nil && evt.Data != nil {
-			// The account is read now, not in the goroutine: a sync that outlives a
-			// re-pairing must still write under the account it came from.
-			go disappearing.learnFromHistorySync(mycli.userID, ownAccountJID(mycli.WAClient), lidAliasesFor(mycli.WAClient), evt.Data)
+		// Use one immutable snapshot for both workers. Device.Delete can
+		// clear ID and replace Contacts even during event dispatch.
+		var source historySyncSource
+		if current := mycli.historySource.Load(); current != nil {
+			source = *current
+		}
+		if timers := disappearing; timers != nil && evt.Data != nil && source.owner != "" {
+			safeGo("disappearing-history-sync", func() {
+				timers.learnFromHistorySync(mycli.userID, source.owner, source.aliases, evt.Data)
+			})
 		}
 
-		// Save HistorySync messages to message_history table
 		if evt.Data != nil && evt.Data.Conversations != nil {
-			go func() {
+			accountOwnerJID, contactsStore := source.owner, source.contacts
+			safeGo("history-sync-save", func() {
 
 				// Local retention does not control HistorySync webhook delivery.
 				// Avoid processing disabled/deleted users; each insert rechecks the
@@ -1423,12 +1425,6 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				}
 				if limit <= 0 {
 					return
-				}
-
-				// Get the account owner's JID for messages sent by the instance
-				accountOwnerJID := ""
-				if mycli.WAClient.Store != nil && mycli.WAClient.Store.ID != nil {
-					accountOwnerJID = mycli.WAClient.Store.ID.ToNonAD().String()
 				}
 
 				savedCount := 0
@@ -1628,11 +1624,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 						// Try to get PushName from store if available
 						pushName := ""
-						if !isFromMe && senderJIDForInfo.User != "" {
-							if mycli.WAClient != nil && mycli.WAClient.Store != nil {
-								if contact, err := mycli.WAClient.Store.Contacts.GetContact(context.Background(), senderJIDForInfo); err == nil {
-									pushName = contact.PushName
-								}
+						if !isFromMe && senderJIDForInfo.User != "" && contactsStore != nil {
+							if contact, err := contactsStore.GetContact(context.Background(), senderJIDForInfo); err == nil {
+								pushName = contact.PushName
 							}
 						}
 
@@ -1712,7 +1706,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 						Int("savedCount", savedCount).
 						Msg("Saved HistorySync messages to message_history")
 				}
-			}()
+			})
 		}
 
 	case *events.AppState:
@@ -1963,16 +1957,31 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "PasskeyRequest"
 		postmap["publicKey"] = evt.PublicKey
 		dowebhook = 1
-		log.Info().Msg("Passkey request received (event handler)")
+		log.Info().Msg("Passkey request received")
 	case *events.PairPasskeyConfirmation:
+		if evt.SkipHandoffUX {
+			// whatsmeow's GetQRChannel automatically confirms when SkipHandoffUX is true.
+			deletePendingPasskeyForClient(mycli.userID, mycli.WAClient)
+			log.Info().Msg("Passkey confirmation: SkipHandoffUX=true, handled automatically by whatsmeow")
+			return
+		}
+		storePendingPasskey(mycli.userID, &PendingPasskeyState{
+			Confirmation: evt,
+			Client:       mycli.WAClient,
+		})
 		postmap["type"] = "PasskeyConfirmation"
 		postmap["code"] = evt.Code
 		postmap["skipHandoffUX"] = evt.SkipHandoffUX
 		dowebhook = 1
 		log.Info().Bool("skipHandoffUX", evt.SkipHandoffUX).Msg("Passkey confirmation received")
 	case *events.PairPasskeyError:
+		if !evt.Continuation {
+			deletePendingPasskeyForClient(mycli.userID, mycli.WAClient)
+		}
 		postmap["type"] = "PairPasskeyError"
-		postmap["error"] = evt.Error.Error()
+		if evt.Error != nil {
+			postmap["error"] = evt.Error.Error()
+		}
 		postmap["continuation"] = evt.Continuation
 		dowebhook = 1
 		log.Warn().Err(evt.Error).Bool("continuation", evt.Continuation).Msg("Passkey pairing error")

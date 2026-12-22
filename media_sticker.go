@@ -9,9 +9,41 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/rs/zerolog/log"
 )
+
+const (
+	stickerTranscodeLimit = 90 * time.Second
+	stillStickerDemuxers  = "image2,png_pipe,jpeg_pipe,mjpeg,webp_pipe"
+	videoStickerDemuxers  = "gif,webp_pipe," + transcodeDemuxers
+)
+
+func stickerFFmpegArgs(inputPath, outputPath string, video bool) []string {
+	if video {
+		return []string{
+			"-nostdin", "-v", "error", "-y",
+			"-protocol_whitelist", "file",
+			"-format_whitelist", videoStickerDemuxers,
+			"-t", "10",
+			"-i", inputPath,
+			"-vf", "fps=15,scale=512:512",
+			"-loop", "0", "-an", "-vsync", "0", "-fs", "1000000",
+			"-c:v", "libwebp", "-qscale:v", "10",
+			"-f", "webp", outputPath,
+		}
+	}
+	return []string{
+		"-nostdin", "-v", "error", "-y",
+		"-protocol_whitelist", "file",
+		"-format_whitelist", stillStickerDemuxers,
+		"-i", inputPath,
+		"-vf", "scale=512:512",
+		"-c:v", "libwebp", "-lossless", "1",
+		"-f", "webp", outputPath,
+	}
+}
 
 func processStickerFile(parent context.Context, input *mediaFile, mimeOverride, packID, packName, packPublisher string, emojis []string) (*mediaFile, error) {
 	ctx, cancel, err := mediaContext(parent)
@@ -25,6 +57,8 @@ func processStickerFile(parent context.Context, input *mediaFile, mimeOverride, 
 		return nil, err
 	}
 	defer release()
+	tctx, timeoutCancel := context.WithTimeout(ctx, stickerTranscodeLimit)
+	defer timeoutCancel()
 	mimeType, err := input.sniff()
 	if err != nil {
 		return nil, err
@@ -41,20 +75,19 @@ func processStickerFile(parent context.Context, input *mediaFile, mimeOverride, 
 			return nil, err
 		}
 		out.Close()
-		args := []string{"-y", "-i", input.Path, "-vf", "scale=512:512", "-c:v", "libwebp", "-lossless", "1"}
 		kind := "image"
 		if video {
 			kind = "video/gif"
-			args = []string{"-y", "-t", "10", "-i", input.Path, "-vf", "fps=15,scale=512:512", "-loop", "0", "-an", "-vsync", "0", "-fs", "1000000", "-c:v", "libwebp", "-qscale:v", "10"}
 		}
-		args = append(args, "-f", "webp", converted.Path)
-		cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+		args := stickerFFmpegArgs(input.Path, converted.Path, video)
+		cmd := exec.CommandContext(tctx, "ffmpeg", args...)
 		var diagnostics cappedMediaLog
 		cmd.Stdout = &diagnostics
 		cmd.Stderr = &diagnostics
 		if err = cmd.Run(); err != nil {
 			converted.Close()
-			return nil, fmt.Errorf("failed to convert %s sticker to webp: %w: %s", kind, err, diagnostics.String())
+			log.Warn().Str("kind", kind).Str("ffmpeg", strings.TrimSpace(diagnostics.String())).Err(err).Msg("Failed to convert sticker to webp")
+			return nil, fmt.Errorf("failed to convert %s sticker to webp: %w", kind, err)
 		}
 		if err = converted.refresh(); err != nil {
 			converted.Close()
@@ -66,7 +99,7 @@ func processStickerFile(parent context.Context, input *mediaFile, mimeOverride, 
 	result.MIME = mimeType
 	if mimeType == "image/webp" {
 		if meta := buildStickerMetadata(packID, packName, packPublisher, emojis); meta != nil {
-			updated, err := injectMediaEXIF(ctx, result, buildWhatsAppEXIF(meta))
+			updated, err := injectMediaEXIF(tctx, result, buildWhatsAppEXIF(meta))
 			if err != nil {
 				log.Warn().Err(err).Msg("failed to inject EXIF chunk; sending sticker without metadata")
 			} else {

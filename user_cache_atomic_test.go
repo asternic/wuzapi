@@ -110,7 +110,7 @@ func TestCachedUserInfoColdLoadOrdering(t *testing.T) {
 			<-done
 			current, found := userinfocache.Get(token)
 			if invalidate {
-				if found || updateCachedQRCode(token, "late-qr") {
+				if found || updateCachedQRCode(token, id, "late-qr") {
 					t.Fatal("late cache fill/update resurrected an invalidated account")
 				}
 			} else if !found || current.(Values).Get("Events") != "new" {
@@ -181,7 +181,7 @@ func TestCachedAuthorizationRevokedAfterAdminMutation(t *testing.T) {
 			if rec.Code != http.StatusOK {
 				t.Fatalf("admin status %d: %s", rec.Code, rec.Body.String())
 			}
-			if updateCachedQRCode(oldToken, "late-qr") {
+			if updateCachedQRCode(oldToken, id, "late-qr") {
 				t.Fatal("revoked credential was recreated")
 			}
 			check := func(token string, want int) {

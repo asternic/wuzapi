@@ -356,7 +356,7 @@ func publishToRabbitLocked(data []byte, queueOverride ...string) error {
 	return err
 }
 
-func sendToGlobalRabbit(jsonData []byte, token string, userID string, queueName ...string) {
+func sendToGlobalRabbit(jsonData []byte, instanceName string, userID string, queueName ...string) {
 	if !rabbitIsEnabled() {
 		// Check if RabbitMQ is configured but disabled due to connection issues
 		rabbitURL := os.Getenv("RABBITMQ_URL")
@@ -381,13 +381,6 @@ func sendToGlobalRabbit(jsonData []byte, token string, userID string, queueName 
 		return
 	}
 
-	// Extract instance information
-	instance_name := ""
-	userinfo, found := userinfocache.Get(token)
-	if found {
-		instance_name = userinfo.(Values).Get("Name")
-	}
-
 	// Parse the original JSON into a map
 	var originalData map[string]interface{}
 	err := json.Unmarshal(jsonData, &originalData)
@@ -398,7 +391,7 @@ func sendToGlobalRabbit(jsonData []byte, token string, userID string, queueName 
 
 	// Add the new fields directly to the original data
 	originalData["userID"] = userID
-	originalData["instanceName"] = instance_name
+	originalData["instanceName"] = instanceName
 
 	// Marshal back to JSON
 	enhancedJSON, err := json.Marshal(originalData)
