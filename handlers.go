@@ -946,10 +946,10 @@ func (s *server) GetStatus() http.HandlerFunc {
 			"region":         "",
 			"bucket":         "",
 			"access_key":     "***",
-			"path_style":     false,
+			"path_style":     true,
 			"public_url":     "",
-			"media_delivery": "",
-			"retention_days": 0,
+			"media_delivery": "base64",
+			"retention_days": 30,
 		}
 		hmacConfigured := false
 
@@ -968,10 +968,10 @@ func (s *server) GetStatus() http.HandlerFunc {
 			       COALESCE(s3_endpoint, ''),
 			       COALESCE(s3_region, ''),
 			       COALESCE(s3_bucket, ''),
-			       COALESCE(s3_path_style, false),
+			       COALESCE(s3_path_style, true),
 			       COALESCE(s3_public_url, ''),
-			       COALESCE(media_delivery, ''),
-			       COALESCE(s3_retention_days, 0),
+			       COALESCE(NULLIF(media_delivery, ''), 'base64'),
+			       COALESCE(s3_retention_days, 30),
 			       hmac_key
 			FROM users WHERE id = $1`, txtid).Scan(
 			&proxyURL, &proxyPoolID, &webhookUseProxy,
@@ -3115,9 +3115,9 @@ func (s *server) DeleteMessage() http.HandlerFunc {
 			return
 		}
 
-		recipient, ok := parseJID(t.Phone)
-		if !ok {
-			s.Respond(w, r, http.StatusBadRequest, errors.New("could not parse Phone"))
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, nil, nil)
+		if err != nil {
+			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
 
@@ -4173,7 +4173,8 @@ func (s *server) React() http.HandlerFunc {
 
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -4199,9 +4200,9 @@ func (s *server) React() http.HandlerFunc {
 			return
 		}
 
-		recipient, ok := parseJID(t.Phone)
-		if !ok {
-			s.Respond(w, r, http.StatusBadRequest, errors.New("could not parse Group JID"))
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, nil, nil)
+		if err != nil {
+			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
 
@@ -4247,7 +4248,7 @@ func (s *server) React() http.HandlerFunc {
 			},
 		}
 
-		resp, err = sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid), context.Background(), recipient, msg)
+		resp, err = sendMessageWithRecovery(txtid, client, context.Background(), recipient, msg)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("error sending message: %v", err)))
 			return
@@ -5766,12 +5767,12 @@ func (s *server) ListUsers() http.HandlerFunc {
 				"region":         "",
 				"bucket":         "",
 				"access_key":     "***",
-				"path_style":     false,
+				"path_style":     true,
 				"public_url":     "",
-				"media_delivery": "",
-				"retention_days": 0,
+				"media_delivery": "base64",
+				"retention_days": 30,
 			}
-			err = s.db.QueryRow(`SELECT COALESCE(s3_enabled, false), COALESCE(s3_endpoint, ''), COALESCE(s3_region, ''), COALESCE(s3_bucket, ''), COALESCE(s3_path_style, false), COALESCE(s3_public_url, ''), COALESCE(media_delivery, ''), COALESCE(s3_retention_days, 0) FROM users WHERE id = $1`, user.Id).Scan(&s3Enabled, &s3Endpoint, &s3Region, &s3Bucket, &s3PathStyle, &s3PublicURL, &s3MediaDelivery, &s3RetentionDays)
+			err = s.db.QueryRow(`SELECT COALESCE(s3_enabled, false), COALESCE(s3_endpoint, ''), COALESCE(s3_region, ''), COALESCE(s3_bucket, ''), COALESCE(s3_path_style, true), COALESCE(s3_public_url, ''), COALESCE(NULLIF(media_delivery, ''), 'base64'), COALESCE(s3_retention_days, 30) FROM users WHERE id = $1`, user.Id).Scan(&s3Enabled, &s3Endpoint, &s3Region, &s3Bucket, &s3PathStyle, &s3PublicURL, &s3MediaDelivery, &s3RetentionDays)
 			if err == nil {
 				// Overwrite defaults with actual values if the query succeeded
 				s3Config["enabled"] = s3Enabled
@@ -5825,12 +5826,14 @@ func (s *server) AddUser() http.HandlerFunc {
 			Expiration        int          `json:"expiration,omitempty"`
 			Events            string       `json:"events,omitempty"`
 			ProxyConfig       *ProxyConfig `json:"proxyConfig,omitempty"`
-			S3Config          *S3Config    `json:"s3Config,omitempty"`
+			S3Config          S3Config     `json:"s3Config,omitempty"`
 			HmacKey           string       `json:"hmacKey,omitempty"`
 			History           int          `json:"history,omitempty"`
 			DaysToSyncHistory *int         `json:"days_to_sync_history,omitempty"`
 		}
 
+		// Decode over the defaults so explicit false and zero remain meaningful.
+		user.S3Config = S3Config{PathStyle: true, MediaDelivery: "base64", RetentionDays: 30}
 		if err := json.NewDecoder(r.Body).Decode(&user); err != nil {
 			log.Error().Err(err).Msg("Failed to decode user payload")
 			s.respondWithJSON(w, http.StatusBadRequest, map[string]interface{}{
@@ -5858,7 +5861,7 @@ func (s *server) AddUser() http.HandlerFunc {
 			return
 		}
 
-		log.Debug().Bool("proxy_config_provided", user.ProxyConfig != nil).Bool("s3_config_provided", user.S3Config != nil).Msg("Received user configuration")
+		log.Debug().Bool("proxy_config_provided", user.ProxyConfig != nil).Bool("s3_enabled", user.S3Config.Enabled).Msg("Received user configuration")
 
 		// Set defaults only if nil
 		if user.Events == "" {
@@ -5868,8 +5871,8 @@ func (s *server) AddUser() http.HandlerFunc {
 			user.ProxyConfig = &ProxyConfig{}
 		}
 		webhookUseProxy := resolveWebhookUseProxy(user.ProxyConfig.WebhookUseProxy)
-		if user.S3Config == nil {
-			user.S3Config = &S3Config{}
+		if user.S3Config.MediaDelivery == "" {
+			user.S3Config.MediaDelivery = "base64"
 		}
 		if user.Webhook == "" {
 			user.Webhook = ""
@@ -5951,7 +5954,7 @@ func (s *server) AddUser() http.HandlerFunc {
 		}
 
 		// Initialize S3Manager if necessary
-		if user.S3Config != nil && user.S3Config.Enabled {
+		if user.S3Config.Enabled {
 			s3Config := &S3Config{
 				Enabled:       user.S3Config.Enabled,
 				Endpoint:      user.S3Config.Endpoint,
@@ -6890,15 +6893,15 @@ func (s *server) GetS3Config() http.HandlerFunc {
 
 		err := s.db.Get(&config, `
 			SELECT 
-				s3_enabled as enabled,
-				s3_endpoint as endpoint,
-				s3_region as region,
-				s3_bucket as bucket,
-				s3_access_key as access_key,
-				s3_path_style as path_style,
-				s3_public_url as public_url,
-				media_delivery,
-				s3_retention_days as retention_days
+				COALESCE(s3_enabled, false) as enabled,
+				COALESCE(s3_endpoint, '') as endpoint,
+				COALESCE(s3_region, '') as region,
+				COALESCE(s3_bucket, '') as bucket,
+				COALESCE(s3_access_key, '') as access_key,
+				COALESCE(s3_path_style, true) as path_style,
+				COALESCE(s3_public_url, '') as public_url,
+				COALESCE(NULLIF(media_delivery, ''), 'base64') as media_delivery,
+				COALESCE(s3_retention_days, 30) as retention_days
 			FROM users WHERE id = $1`, txtid)
 
 		if err != nil {
@@ -6941,15 +6944,15 @@ func (s *server) TestS3Connection() http.HandlerFunc {
 
 		err := s.db.Get(&config, `
 			SELECT 
-				s3_enabled as enabled,
-				s3_endpoint as endpoint,
-				s3_region as region,
-				s3_bucket as bucket,
-				s3_access_key as access_key,
-				s3_secret_key as secret_key,
-				s3_path_style as path_style,
-				s3_public_url as public_url,
-				s3_retention_days as retention_days
+				COALESCE(s3_enabled, false) as enabled,
+				COALESCE(s3_endpoint, '') as endpoint,
+				COALESCE(s3_region, '') as region,
+				COALESCE(s3_bucket, '') as bucket,
+				COALESCE(s3_access_key, '') as access_key,
+				COALESCE(s3_secret_key, '') as secret_key,
+				COALESCE(s3_path_style, true) as path_style,
+				COALESCE(s3_public_url, '') as public_url,
+				COALESCE(s3_retention_days, 30) as retention_days
 			FROM users WHERE id = $1`, txtid)
 
 		if err != nil {
@@ -7800,17 +7803,31 @@ func (s *server) publishSentMessageEvent(token, userID, txtid string, recipient 
 	if client.Store != nil && client.Store.LIDs != nil {
 		ctx := context.Background()
 
-		// Get sender LID
+		// Get sender alternate JID (LID for PN, PN for LID)
 		if !senderJID.IsEmpty() {
-			if lid, err := client.Store.LIDs.GetLIDForPN(ctx, senderJID); err == nil && !lid.IsEmpty() {
-				senderLID = lid
+			switch senderJID.Server {
+			case types.DefaultUserServer:
+				if lid, err := client.Store.LIDs.GetLIDForPN(ctx, senderJID); err == nil && !lid.IsEmpty() {
+					senderLID = lid
+				}
+			case types.HiddenUserServer:
+				if pn, err := client.Store.LIDs.GetPNForLID(ctx, senderJID); err == nil && !pn.IsEmpty() {
+					senderLID = pn
+				}
 			}
 		}
 
-		// Get recipient LID (only for non-group chats)
+		// Get recipient alternate JID (LID for PN, PN for LID) for non-group chats
 		if !isGroup && !recipient.IsEmpty() {
-			if lid, err := client.Store.LIDs.GetLIDForPN(ctx, recipient); err == nil && !lid.IsEmpty() {
-				recipientLID = lid
+			switch recipient.Server {
+			case types.DefaultUserServer:
+				if lid, err := client.Store.LIDs.GetLIDForPN(ctx, recipient); err == nil && !lid.IsEmpty() {
+					recipientLID = lid
+				}
+			case types.HiddenUserServer:
+				if pn, err := client.Store.LIDs.GetPNForLID(ctx, recipient); err == nil && !pn.IsEmpty() {
+					recipientLID = pn
+				}
 			}
 		}
 	}
