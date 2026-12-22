@@ -15,6 +15,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -115,6 +116,7 @@ type MyClient struct {
 	s              *server
 	// Repairs app state collections that fail to sync; nil in tests that build MyClient by hand.
 	appStateRecovery *appStateRecovery
+	historySource    atomic.Pointer[historySyncSource]
 }
 
 // safeGo runs fn in a new goroutine with a defer recover so a panic inside
@@ -690,11 +692,6 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		}
 	}()
 
-	// Now we can use the client with the manager
-	clientManager.SetWhatsmeowClient(userID, client)
-
-	s.configureHistorySyncClient(client, userID)
-
 	mycli := MyClient{
 		WAClient:       client,
 		eventHandlerID: 1,
@@ -703,6 +700,10 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 		db:             s.db,
 		s:              s,
 	}
+	// Install the history source before publishing the client to other goroutines.
+	mycli.initHistorySource(deviceStore)
+	clientManager.SetWhatsmeowClient(userID, client)
+	s.configureHistorySyncClient(client, userID)
 	mycli.appStateRecovery = newAppStateRecovery(userID, client)
 	mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
 
@@ -1407,29 +1408,20 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["type"] = "HistorySync"
 		dowebhook = 1
 
-		if disappearing != nil && evt.Data != nil {
-			// The account is read now, not in the goroutine: a sync that outlives a
-			// re-pairing must still write under the account it came from.
-			ownerJID := ownAccountJID(mycli.WAClient)
-			aliases := lidAliasesFor(mycli.WAClient)
+		// Use one immutable snapshot for both workers. Device.Delete can
+		// clear ID and replace Contacts even during event dispatch.
+		var source historySyncSource
+		if current := mycli.historySource.Load(); current != nil {
+			source = *current
+		}
+		if timers := disappearing; timers != nil && evt.Data != nil && source.owner != "" {
 			safeGo("disappearing-history-sync", func() {
-				disappearing.learnFromHistorySync(mycli.userID, ownerJID, aliases, evt.Data)
+				timers.learnFromHistorySync(mycli.userID, source.owner, source.aliases, evt.Data)
 			})
 		}
 
-		// Save HistorySync messages to message_history table
 		if evt.Data != nil && evt.Data.Conversations != nil {
-			// Snapshot store fields synchronously before spawning the background
-			// goroutine so concurrent Logout/Device.Delete cannot race on Store.ID
-			// or Store.Contacts.
-			accountOwnerJID := ""
-			var contactsStore store.ContactStore
-			if mycli.WAClient != nil && mycli.WAClient.Store != nil {
-				if owner := mycli.WAClient.Store.GetJID(); !owner.IsEmpty() {
-					accountOwnerJID = owner.ToNonAD().String()
-				}
-				contactsStore = mycli.WAClient.Store.Contacts
-			}
+			accountOwnerJID, contactsStore := source.owner, source.contacts
 			safeGo("history-sync-save", func() {
 
 				// Local retention does not control HistorySync webhook delivery.

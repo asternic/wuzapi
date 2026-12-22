@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-resty/resty/v2"
+	"github.com/jmoiron/sqlx"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -131,10 +132,18 @@ func TestHistorySyncSnapshotsStoreSynchronouslyAndSurvivesDeviceDelete(t *testin
 	device := &store.Device{ID: &owner, Contacts: nil}
 	waClient := whatsmeow.NewClient(device, nil)
 	mycli := &MyClient{WAClient: waClient, userID: userID, token: token, db: s.db, s: s}
+	mycli.initHistorySource(device)
 
+	mycli.myEventHandler(historySnapshotEvent())
+	// Simulate teardown immediately after dispatch.
+	device.ID = nil
+	checkHistorySnapshot(t, s, userID, owner)
+}
+
+func historySnapshotEvent() *events.HistorySync {
 	chatID := "5511988887777@s.whatsapp.net"
 	ts := uint64(1700000100)
-	evt := &events.HistorySync{
+	return &events.HistorySync{
 		Data: &waHistorySync.HistorySync{
 			Conversations: []*waHistorySync.Conversation{
 				{
@@ -167,11 +176,10 @@ func TestHistorySyncSnapshotsStoreSynchronouslyAndSurvivesDeviceDelete(t *testin
 			},
 		},
 	}
+}
 
-	mycli.myEventHandler(evt)
-	// Simulate immediate Device.Delete clearing device.ID concurrently with the goroutine.
-	device.ID = nil
-
+func checkHistorySnapshot(t *testing.T, s *server, userID string, owner types.JID) {
+	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		var rows []HistoryMessage
@@ -284,4 +292,58 @@ func TestGlobalAndMediaWebhooksDeliverAfterClientTeardown(t *testing.T) {
 			t.Fatal("media webhook dropped after immediate HTTP client teardown")
 		}
 	}
+}
+
+// Signal after the SQL delete, just before Device.Delete clears ID and
+// replaces Contacts. Those writes must not race with HistorySync dispatch.
+type historyDeleteBarrier struct {
+	store.DeviceContainer
+	deleted chan struct{}
+}
+
+func (b historyDeleteBarrier) DeleteDevice(ctx context.Context, d *store.Device) error {
+	err := b.DeviceContainer.DeleteDevice(ctx, d)
+	close(b.deleted)
+	return err
+}
+
+type historyTestContacts struct{ store.ContactStore }
+
+func (historyTestContacts) GetContact(context.Context, types.JID) (types.ContactInfo, error) {
+	return types.ContactInfo{PushName: "SnapshotPeer"}, nil
+}
+
+func TestHistorySyncConcurrentDeviceDelete(t *testing.T) {
+	historyDrivers(t, func(t *testing.T, db *sqlx.DB) {
+		s := deviceTestServer(t, db)
+		const userID, token = "history-delete", "test-history-delete"
+		seedClientHistory(t, s, userID, token, 50)
+		t.Cleanup(func() { deleteCachedUserInfo(token) })
+		device := savedTestDevice(t, "15551234567:95@s.whatsapp.net")
+		owner := device.GetJID()
+		device.Contacts = historyTestContacts{device.Contacts}
+		previous := disappearing
+		disappearing = newDisappearingStore(db)
+		t.Cleanup(func() { disappearing = previous })
+		mycli := &MyClient{WAClient: whatsmeow.NewClient(device, nil), userID: userID, token: token, db: db, s: s}
+		mycli.initHistorySource(device)
+		evt := historySnapshotEvent()
+		deleted := make(chan struct{})
+		device.Container = historyDeleteBarrier{device.Container, deleted}
+		done := make(chan error, 1)
+		go func() { done <- device.Delete(context.Background()) }()
+		<-deleted
+		mycli.myEventHandler(evt)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		checkHistorySnapshot(t, s, userID, owner)
+		var data string
+		if err := db.Get(&data, db.Rebind("SELECT datajson FROM message_history WHERE user_id=? AND message_id=?"), userID, "hs-in-1"); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(data, "SnapshotPeer") {
+			t.Fatal("incoming history lost its session contact store")
+		}
+	})
 }

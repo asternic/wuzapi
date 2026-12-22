@@ -39,6 +39,7 @@ func TestHistorySyncSenderPersistence(t *testing.T) {
 		device.ID = &owner
 		device.Contacts = sqlstore.NewSQLStore(container, owner)
 		client := &MyClient{WAClient: whatsmeow.NewClient(device, nil), userID: user, token: "history-sender-token", db: db, s: &server{db: db}}
+		client.initHistorySource(device)
 		cases := []struct {
 			id, chat, keyParticipant, participant, want string
 			fromMe                                      bool

@@ -13,6 +13,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -217,7 +218,14 @@ func disappearingChatKey(chat types.JID, aliases chatAliases) (string, bool) {
 
 // lidAliasesFor maps a chat to its other form through the client's store.
 func lidAliasesFor(client *whatsmeow.Client) chatAliases {
-	if client == nil || client.Store == nil || client.Store.LIDs == nil {
+	if client == nil || client.Store == nil {
+		return nil
+	}
+	return lidAliasesForStore(client.Store.LIDs)
+}
+
+func lidAliasesForStore(lids store.LIDStore) chatAliases {
+	if lids == nil {
 		return nil
 	}
 	return func(j types.JID) []types.JID {
@@ -227,9 +235,9 @@ func lidAliasesFor(client *whatsmeow.Client) chatAliases {
 		var err error
 		switch j.Server {
 		case types.HiddenUserServer:
-			other, err = client.Store.LIDs.GetPNForLID(ctx, j)
+			other, err = lids.GetPNForLID(ctx, j)
 		case types.DefaultUserServer:
-			other, err = client.Store.LIDs.GetLIDForPN(ctx, j)
+			other, err = lids.GetLIDForPN(ctx, j)
 		default:
 			return nil
 		}

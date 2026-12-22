@@ -156,6 +156,8 @@ func TestPairingReappliesContactPrivacyAfterTheDeviceIsSaved(t *testing.T) {
 
 		device := container.NewDevice()
 		applyContactPrivacy(device, contactStoreSkipped())
+		client := &MyClient{WAClient: whatsmeow.NewClient(device, nil), userID: "paired", token: "paired", db: db, s: s}
+		client.initHistorySource(device)
 		device.ID = &jid
 		device.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{}, AccountSignature: make([]byte, 64), AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
 		if err := device.Save(context.Background()); err != nil {
@@ -166,6 +168,14 @@ func TestPairingReappliesContactPrivacyAfterTheDeviceIsSaved(t *testing.T) {
 		}
 		if _, discarded := device.ChatSettings.(discardChatSettingsStore); !discarded {
 			t.Fatalf("chat settings store immediately after Save() is %T, want discardChatSettingsStore", device.ChatSettings)
+		}
+
+		source := client.historySource.Load()
+		if source == nil || source.owner != jid.ToNonAD().String() || source.aliases == nil {
+			t.Fatal("history source not initialized before PairSuccess")
+		}
+		if _, ok := source.contacts.(discardContactStore); !ok {
+			t.Fatal("history source bypassed contact privacy")
 		}
 
 		// WASA root secret must still delegate to the newly initialized SQL store.
@@ -194,7 +204,6 @@ func TestPairingReappliesContactPrivacyAfterTheDeviceIsSaved(t *testing.T) {
 
 		// PairSuccess must leave privacy stores intact without racing or double-wrapping.
 		insertDeviceTestUser(t, s, "paired", "", "")
-		client := &MyClient{WAClient: whatsmeow.NewClient(device, nil), userID: "paired", token: "paired", db: db, s: s}
 		client.myEventHandler(&events.PairSuccess{ID: jid})
 
 		if _, discarded := device.Contacts.(discardContactStore); !discarded {
