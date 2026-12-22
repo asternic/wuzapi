@@ -825,3 +825,53 @@ func TestGroupList(t *testing.T) {
 		t.Errorf("Expected either result or error field")
 	}
 }
+
+func TestRouteUserPNRequest(t *testing.T) {
+	s := makeTestServer(t)
+
+	addRequest := newRequest("1", "admin.users.add", map[string]interface{}{
+		"adminToken": "test-admin-token",
+		"name":       "PNUser",
+		"token":      "test-user-token",
+	}).toJSON(t)
+	executeRequest(t, s, addRequest)
+
+	pnRequest := newRequest("pn-001", "user.pn", map[string]interface{}{
+		"token": "test-user-token",
+		"lid":   "1234567890@lid",
+	}).toJSON(t)
+	pnResponse := executeRequest(t, s, pnRequest)
+
+	rpcErr := assertJSONRPC20Error(t, pnResponse, "pn-001", 500)
+	if rpcErr["message"] != "no session" {
+		t.Fatalf("expected registered endpoint without session: %v", rpcErr)
+	}
+}
+
+func TestRouteUserPNRequestRequiresLidParameter(t *testing.T) {
+	s := makeTestServer(t)
+
+	request := newRequest("pn-002", "user.pn", map[string]interface{}{
+		"token": "test-user-token",
+	}).toJSON(t)
+	response := executeRequest(t, s, request)
+
+	expected := map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      "pn-002",
+	}
+	if diff := compareJSON(expected, response); diff != "" {
+		t.Errorf("Response mismatch:\n%s", diff)
+	}
+
+	errData, ok := response["error"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected JSON-RPC error payload, got: %#v", response)
+	}
+	if msg, _ := errData["message"].(string); msg != "missing or invalid lid parameter" {
+		t.Fatalf("unexpected error message: %v", errData["message"])
+	}
+	if code, _ := errData["code"].(float64); code != 400 {
+		t.Fatalf("unexpected error code: %v", errData["code"])
+	}
+}

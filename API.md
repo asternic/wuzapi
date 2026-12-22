@@ -836,6 +836,32 @@ Response:
 
 ---
 
+## Temporary phone lookup for legacy integrations
+
+**Temporary compatibility endpoint.** WhatsApp may stop supplying phone numbers. This endpoint may be deprecated or removed. Store full LIDs and support replies using the original chat JID even when no phone is available.
+
+Use `GET /user/pn/{lid}` with a user token and a full numeric LID. The lookup is local. It requires a live message in the current session with a primary LID and its corresponding phone JID in WhatsApp metadata. A mapping learned only by another session or present only in the shared store is insufficient. The stored mapping must still agree.
+
+Each client keeps up to 4,096 such pairs in memory, evicting the oldest inserted pair first. Restarting the service, replacing the client, logging out or pairing again discards these observations. No message history setting is required.
+
+```bash
+curl -H "token: $USER_TOKEN" 'http://localhost:8080/user/pn/456@lid'
+```
+
+```json
+{"code":200,"success":true,"data":{"lid":"456@lid","pn":"123@s.whatsapp.net"}}
+```
+
+The equivalent stdio request returns the same two fields under `result`.
+
+```json
+{"jsonrpc":"2.0","id":"lookup","method":"user.pn","params":{"token":"YOUR_USER_TOKEN","lid":"456@lid"}}
+```
+
+Invalid identifiers return 400. Missing or invalid tokens return 401. A 404 means the phone is unavailable to this session and says nothing about account existence. Session or storage failures return 500.
+
+---
+
 ## Checks Users
 
 Checks if phone numbers are registered as Whatsapp users
