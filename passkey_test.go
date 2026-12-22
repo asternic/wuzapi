@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-resty/resty/v2"
 	"github.com/gorilla/mux"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
@@ -92,8 +93,8 @@ func TestPendingPasskeyState_Lifecycle(t *testing.T) {
 		if pk := peekPendingPasskey("u1"); pk != nil {
 			t.Fatalf("peek expected nil, got %+v", pk)
 		}
-		if pk := getAndConsumePendingPasskey("u1"); pk != nil {
-			t.Fatalf("consume expected nil, got %+v", pk)
+		if consumePendingPasskey("u1", nil) {
+			t.Fatal("consumed missing state")
 		}
 	})
 
@@ -113,7 +114,7 @@ func TestPendingPasskeyState_Lifecycle(t *testing.T) {
 		state := &PendingPasskeyState{Request: &events.PairPasskeyRequest{}}
 		storePendingPasskey("u3", state)
 
-		if pk := getAndConsumePendingPasskey("u3"); pk == nil {
+		if !consumePendingPasskey("u3", state) {
 			t.Fatal("consume: expected state")
 		}
 		if pk := peekPendingPasskey("u3"); pk != nil {
@@ -125,8 +126,8 @@ func TestPendingPasskeyState_Lifecycle(t *testing.T) {
 		state := &PendingPasskeyState{Request: &events.PairPasskeyRequest{}}
 		storePendingPasskey("u4", state)
 
-		_ = getAndConsumePendingPasskey("u4")
-		if pk := getAndConsumePendingPasskey("u4"); pk != nil {
+		consumePendingPasskey("u4", state)
+		if consumePendingPasskey("u4", state) {
 			t.Fatal("second consume should return nil")
 		}
 	})
@@ -140,7 +141,7 @@ func TestPendingPasskeyState_DeleteExplicitly(t *testing.T) {
 		t.Fatal("expected state after store")
 	}
 
-	deletePendingPasskey("d1")
+	consumePendingPasskey("d1", peekPendingPasskey("d1"))
 	if peekPendingPasskey("d1") != nil {
 		t.Fatal("expected nil after explicit delete")
 	}
@@ -152,7 +153,7 @@ func TestPendingPasskeyState_IsolationBetweenUsers(t *testing.T) {
 	storePendingPasskey("iso-a", &PendingPasskeyState{Request: &events.PairPasskeyRequest{}})
 	storePendingPasskey("iso-b", &PendingPasskeyState{Request: &events.PairPasskeyRequest{}})
 
-	getAndConsumePendingPasskey("iso-a")
+	consumePendingPasskey("iso-a", peekPendingPasskey("iso-a"))
 
 	if peekPendingPasskey("iso-a") != nil {
 		t.Fatal("user-a should be consumed")
@@ -469,9 +470,9 @@ func TestPasskeyConfirm_StateWithNilClientReturns400(t *testing.T) {
 	// State exists but Client is nil
 	pendingPasskeyMu.Lock()
 	pendingPasskeyRequests[userID] = &PendingPasskeyState{
-		Request:   &events.PairPasskeyRequest{},
-		Client:    nil,
-		CreatedAt: time.Now(),
+		Confirmation: &events.PairPasskeyConfirmation{},
+		Client:       nil,
+		CreatedAt:    time.Now(),
 	}
 	pendingPasskeyMu.Unlock()
 
@@ -551,8 +552,8 @@ func TestPasskeyResponseAndConfirmSuccessReturnJSONWithoutPanic(t *testing.T) {
 
 	t.Run("PasskeyConfirm success", func(t *testing.T) {
 		storePendingPasskey("pk-ok-2", &PendingPasskeyState{
-			Request: &events.PairPasskeyRequest{},
-			Client:  dummyClient,
+			Confirmation: &events.PairPasskeyConfirmation{},
+			Client:       dummyClient,
 		})
 		handler := s.passkeyConfirmHandler(func(ctx context.Context, client *whatsmeow.Client) error {
 			if client != dummyClient {
@@ -580,4 +581,196 @@ func TestPasskeyResponseAndConfirmSuccessReturnJSONWithoutPanic(t *testing.T) {
 			t.Fatal("expected pending passkey state to be cleared after confirm")
 		}
 	})
+}
+
+func TestPasskeyEventTypesAreSupported(t *testing.T) {
+	for _, ev := range []string{"PasskeyRequest", "PasskeyConfirmation", "PairPasskeyError"} {
+		if !isValidEventType(ev) {
+			t.Fatalf("event type %q is not in supportedEventTypes", ev)
+		}
+	}
+}
+
+func TestPasskeyEndToEndResponseThenConfirmationThenConfirm(t *testing.T) {
+	resetPasskeyMap(t)
+	t.Setenv("WEBHOOK_FORMAT", "json")
+	s := makeTestServer(t)
+
+	webhooks := make(chan map[string]interface{}, 8)
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+			webhooks <- payload
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	const userID, token = "pk-e2e-user", "pk-e2e-token"
+	userinfocache.SetDefault(token, Values{m: map[string]string{
+		"Id":      userID,
+		"Token":   token,
+		"Name":    "PasskeyUser",
+		"Events":  "PasskeyRequest,PasskeyConfirmation,PairPasskeyError",
+		"Webhook": hookSrv.URL,
+	}})
+	clientManager.SetHTTPClient(userID, resty.New())
+	t.Cleanup(func() {
+		userinfocache.Delete(token)
+		clientManager.DeleteHTTPClient(userID)
+	})
+
+	dummyClient := &whatsmeow.Client{}
+	mycli := &MyClient{WAClient: dummyClient, userID: userID, token: token, db: s.db, s: s}
+
+	// Step 1: PairPasskeyRequest arrives.
+	fakePK := &types.WebAuthnPublicKey{RelyingPartID: "whatsapp.com", Timeout: 600000}
+	mycli.myEventHandler(&events.PairPasskeyRequest{PublicKey: fakePK})
+
+	select {
+	case ev := <-webhooks:
+		if ev["type"] != "PasskeyRequest" {
+			t.Fatalf("expected PasskeyRequest webhook, got %v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not receive PasskeyRequest webhook")
+	}
+
+	// Step 2: Frontend sends PasskeyResponse (consumes the request).
+	respHandler := s.passkeyResponseHandler(func(ctx context.Context, client *whatsmeow.Client, resp *types.WebAuthnResponse) error {
+		if client != dummyClient {
+			t.Fatal("unexpected client in PasskeyResponse")
+		}
+		return nil
+	})
+	respReq := injectUserInfo(httptest.NewRequest(http.MethodPost, "/session/passkey-response", strings.NewReader(`{"response":{}}`)), userID)
+	respRec := httptest.NewRecorder()
+	respHandler(respRec, respReq)
+	if respRec.Code != http.StatusOK {
+		t.Fatalf("PasskeyResponse status = %d, body = %s", respRec.Code, respRec.Body.String())
+	}
+
+	// Step 3: WhatsApp sends PairPasskeyConfirmation (SkipHandoffUX=false).
+	mycli.myEventHandler(&events.PairPasskeyConfirmation{Code: "1234-5678", SkipHandoffUX: false})
+
+	select {
+	case ev := <-webhooks:
+		if ev["type"] != "PasskeyConfirmation" || ev["code"] != "1234-5678" {
+			t.Fatalf("expected PasskeyConfirmation webhook with code 1234-5678, got %v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not receive PasskeyConfirmation webhook")
+	}
+
+	// GetPasskeyStatus should report passkeyPending=false because the WebAuthn request was already consumed.
+	stReq := injectUserInfo(httptest.NewRequest(http.MethodGet, "/session/passkey-status", nil), userID)
+	stRec := httptest.NewRecorder()
+	s.GetPasskeyStatus()(stRec, stReq)
+	if data := getData(t, stRec); data["passkeyPending"] != false || data["confirmationCode"] != "1234-5678" {
+		t.Fatal("status did not distinguish the confirmation stage")
+	}
+
+	// Step 4: Frontend calls PasskeyConfirm — must succeed instead of 400!
+	confirmHandler := s.passkeyConfirmHandler(func(ctx context.Context, client *whatsmeow.Client) error {
+		if client != dummyClient {
+			t.Fatal("unexpected client in PasskeyConfirm")
+		}
+		return nil
+	})
+	confirmReq := injectUserInfo(httptest.NewRequest(http.MethodPost, "/session/passkey-confirm", nil), userID)
+	confirmRec := httptest.NewRecorder()
+	confirmHandler(confirmRec, confirmReq)
+	if confirmRec.Code != http.StatusOK {
+		t.Fatalf("PasskeyConfirm status = %d, want 200 (%s)", confirmRec.Code, confirmRec.Body.String())
+	}
+	if peekPendingPasskey(userID) != nil {
+		t.Fatal("expected pending passkey state to be cleared after PasskeyConfirm")
+	}
+}
+
+func TestPasskeyConfirmationSkipHandoffUXSuppressesWebhookAndClearsState(t *testing.T) {
+	resetPasskeyMap(t)
+	t.Setenv("WEBHOOK_FORMAT", "json")
+	s := makeTestServer(t)
+
+	webhooks := make(chan map[string]interface{}, 4)
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+			webhooks <- payload
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	const userID, token = "pk-skip-ux-user", "pk-skip-ux-token"
+	userinfocache.SetDefault(token, Values{m: map[string]string{
+		"Id":      userID,
+		"Token":   token,
+		"Name":    "SkipUXUser",
+		"Events":  "All",
+		"Webhook": hookSrv.URL,
+	}})
+	clientManager.SetHTTPClient(userID, resty.New())
+	t.Cleanup(func() {
+		userinfocache.Delete(token)
+		clientManager.DeleteHTTPClient(userID)
+	})
+
+	dummyClient := &whatsmeow.Client{}
+	storePendingPasskey(userID, &PendingPasskeyState{Request: &events.PairPasskeyRequest{}, Client: dummyClient})
+	mycli := &MyClient{WAClient: dummyClient, userID: userID, token: token, db: s.db, s: s}
+
+	mycli.myEventHandler(&events.PairPasskeyConfirmation{Code: "9999", SkipHandoffUX: true})
+
+	if peekPendingPasskey(userID) != nil {
+		t.Fatal("expected SkipHandoffUX confirmation to clear pending passkey state")
+	}
+	select {
+	case ev := <-webhooks:
+		t.Fatalf("unexpected webhook emitted for SkipHandoffUX=true: %v", ev)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestPasskeyPhaseIsolation(t *testing.T) {
+	resetPasskeyMap(t)
+	s := &server{}
+	const id = "passkey-phase"
+	client := &whatsmeow.Client{}
+	request := &PendingPasskeyState{Client: client, Request: &events.PairPasskeyRequest{}}
+	confirmation := &PendingPasskeyState{Client: client, Confirmation: &events.PairPasskeyConfirmation{Code: "fixture"}}
+	post := func(handler http.HandlerFunc, body string) int {
+		w := httptest.NewRecorder()
+		handler(w, injectUserInfo(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)), id))
+		return w.Code
+	}
+	reject := s.passkeyConfirmHandler(func(context.Context, *whatsmeow.Client) error { t.Error("unexpected confirmation sent"); return nil })
+	storePendingPasskey(id, request)
+	if post(reject, "") != 400 || peekPendingPasskey(id) != request {
+		t.Error("premature confirmation consumed a request")
+	}
+	storePendingPasskey(id, confirmation)
+	if post(s.PasskeyResponse(), `{"response":{}}`) != 400 || peekPendingPasskey(id) != confirmation {
+		t.Error("response retry discarded the confirmation")
+	}
+	storePendingPasskey(id, confirmation)
+	if post(reject, `{"code":"outdated"}`) != 400 || peekPendingPasskey(id) != confirmation {
+		t.Error("accepted a stale code")
+	}
+	storePendingPasskey(id, confirmation)
+	fail := s.passkeyConfirmHandler(func(context.Context, *whatsmeow.Client) error { return context.DeadlineExceeded })
+	if post(fail, "") != 500 || peekPendingPasskey(id) != confirmation {
+		t.Error("failed confirmation cannot be retried")
+	}
+	confirm := s.passkeyConfirmHandler(func(context.Context, *whatsmeow.Client) error {
+		if post(reject, "") != 400 {
+			t.Error("duplicate confirmation accepted")
+		}
+		storePendingPasskey(id, request)
+		return nil
+	})
+	if post(confirm, `{"code":"fixture"}`) != 200 || peekPendingPasskey(id) != request {
+		t.Error("confirmation removed a newer request")
+	}
 }

@@ -32,6 +32,9 @@ var supportedEventTypes = []string{
 	"StreamReplaced",
 	"PairSuccess",
 	"PairError",
+	"PasskeyRequest",
+	"PasskeyConfirmation",
+	"PairPasskeyError",
 	"QR",
 	"QRScannedWithoutMultidevice",
 
