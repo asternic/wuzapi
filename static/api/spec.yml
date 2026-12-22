@@ -547,59 +547,121 @@ paths:
           description: Session is active or its proxy assignment changed concurrently
   /newsletter/create:
     post:
-      tags: [Newsletter]
-      summary: Create a WhatsApp channel
-      description: Stdio method newsletter.create. The stdio line limit is 512 KiB.
-      security: [{ApiKeyAuth: []}]
+      tags:
+        - Newsletter
+      summary: Create a WhatsApp channel (newsletter)
+      description: |
+        If creation fails while the client is connected and the request is active,
+        the server may accept channel terms and retry once. The stdio method
+        `newsletter.create` has a 512 KiB limit for the entire JSON request.
+      security:
+        - ApiKeyAuth: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [Name]
+              required:
+                - Name
               properties:
-                Name: {type: string, minLength: 1}
-                Description: {type: string}
-                Picture: {type: string, description: "Base64 or data URL with up to 5 MiB (5,242,880 bytes) of decoded image data."}
+                Name:
+                  type: string
+                  minLength: 1
+                  example: Product Updates
+                  description: Channel display name.
+                Description:
+                  type: string
+                  example: Official release notes and announcements.
+                  description: Optional channel description.
+                Picture:
+                  type: string
+                  description: Optional base64 or data URL picture with up to 5 MiB (5,242,880 bytes) of decoded image data.
+            example:
+              Name: Product Updates
+              Description: Official release notes and announcements.
       responses:
-        '200': {description: Channel metadata}
-        '400': {description: Missing name or invalid or oversized picture}
+        '200':
+          description: Channel created. Returns channel metadata.
+        '400':
+          description: Missing or blank Name, invalid Picture or oversized image
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
   /newsletter/info:
     get:
-      tags: [Newsletter]
-      summary: Get channel metadata
-      description: Supply jid or code. Stdio method newsletter.info.
-      security: [{ApiKeyAuth: []}]
+      tags:
+        - Newsletter
+      summary: Get channel metadata by JID or invite link
+      description: Returns channel metadata, subscriber count, and viewer role. Provide either `jid` or `code`. Also available in stdio as `newsletter.info`.
+      security:
+        - ApiKeyAuth: []
       parameters:
-        - {in: query, name: jid, schema: {type: string}, description: Bare channel ID or newsletter JID}
-        - {in: query, name: code, schema: {type: string}, description: Invite key or link with a nonempty key}
+        - in: query
+          name: jid
+          required: false
+          description: Channel JID (`120363...@newsletter` or numeric ID).
+          schema:
+            type: string
+        - in: query
+          name: code
+          required: false
+          description: Nonempty channel invite code or a full `https://whatsapp.com/channel/<code>` URL containing the key.
+          schema:
+            type: string
+            minLength: 1
       responses:
-        '200': {description: Channel metadata}
-        '400': {description: Missing identifier or invalid JID or invite key}
+        '200':
+          description: Channel metadata returned
+        '400':
+          description: Missing or invalid jid/code parameter
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
   /newsletter/markviewed:
     post:
-      tags: [Newsletter]
+      tags:
+        - Newsletter
       summary: Mark channel posts as viewed
-      description: Stdio method newsletter.markviewed.
-      security: [{ApiKeyAuth: []}]
+      description: Increments the view counter for one or more channel posts. Also available in stdio as `newsletter.markviewed`.
+      security:
+        - ApiKeyAuth: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [JID, ServerIDs]
+              required:
+                - JID
+                - ServerIDs
               properties:
-                JID: {type: string, description: "Bare ID or @newsletter JID without device or agent segments"}
+                JID:
+                  type: string
+                  example: 120363144038483540@newsletter
+                  description: Bare channel ID or newsletter JID without device or agent segments.
                 ServerIDs:
                   type: array
                   minItems: 1
                   maxItems: 100
-                  items: {type: integer, minimum: 1}
+                  items:
+                    type: integer
+                    minimum: 1
+                  example: [42, 43]
+            example:
+              JID: 120363144038483540@newsletter
+              ServerIDs: [42, 43]
       responses:
-        '200': {description: Channel JID and number of posts marked as viewed}
-        '400': {description: Invalid channel JID or list of server IDs}
+        '200':
+          description: Returns the channel JID and number of posts marked as viewed.
+        '400':
+          description: Invalid or missing JID or ServerIDs
+        '401':
+          description: Invalid user token
+        '500':
+          description: No active session or WhatsApp rejected the operation
   /newsletter/list:
     get:
       tags:
@@ -716,76 +778,6 @@ paths:
           description: Invalid or missing newsletter JID
         500:
           description: No active session or WhatsApp rejected the operation
-  /newsletter/create:
-    post:
-      tags:
-        - Newsletter
-      summary: Create a WhatsApp channel (newsletter)
-      description: Creates a new WhatsApp channel. Accepts channel terms of service once if the first attempt fails. Also available in stdio as `newsletter.create`.
-      security:
-        - ApiKeyAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-                - Name
-              properties:
-                Name:
-                  type: string
-                  example: Product Updates
-                  description: Channel display name.
-                Description:
-                  type: string
-                  example: Official release notes and announcements.
-                  description: Optional channel description.
-                Picture:
-                  type: string
-                  description: Optional channel picture as raw base64 or a data URL.
-            example:
-              Name: Product Updates
-              Description: Official release notes and announcements.
-      responses:
-        '200':
-          description: Channel created
-        '400':
-          description: Missing Name or invalid Picture payload
-        '401':
-          description: Invalid user token
-        '500':
-          description: No active session or WhatsApp rejected the operation
-  /newsletter/info:
-    get:
-      tags:
-        - Newsletter
-      summary: Get channel metadata by JID or invite link
-      description: Returns channel metadata, subscriber count, and viewer role. Provide either `jid` or `code`. Also available in stdio as `newsletter.info`.
-      security:
-        - ApiKeyAuth: []
-      parameters:
-        - in: query
-          name: jid
-          required: false
-          description: Channel JID (`120363...@newsletter` or numeric ID).
-          schema:
-            type: string
-        - in: query
-          name: code
-          required: false
-          description: Channel invite code or full `https://whatsapp.com/channel/<code>` URL.
-          schema:
-            type: string
-      responses:
-        '200':
-          description: Channel metadata returned
-        '400':
-          description: Missing or invalid jid/code parameter
-        '401':
-          description: Invalid user token
-        '500':
-          description: No active session or WhatsApp rejected the operation
   /newsletter/messages:
     get:
       tags:
@@ -816,6 +808,7 @@ paths:
           schema:
             type: integer
             minimum: 0
+            maximum: 1073741824
       responses:
         '200':
           description: Channel messages and totals returned
@@ -847,6 +840,7 @@ paths:
           schema:
             type: integer
             minimum: 1
+            maximum: 1073741824
         - in: query
           name: count
           required: false
@@ -937,45 +931,6 @@ paths:
           description: Reaction sent
         '400':
           description: Invalid or missing JID or ServerID
-        '401':
-          description: Invalid user token
-        '500':
-          description: No active session or WhatsApp rejected the operation
-  /newsletter/markviewed:
-    post:
-      tags:
-        - Newsletter
-      summary: Mark channel posts as viewed
-      description: Increments the view counter for one or more channel posts. Also available in stdio as `newsletter.markviewed`.
-      security:
-        - ApiKeyAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-                - JID
-                - ServerIDs
-              properties:
-                JID:
-                  type: string
-                  example: 120363144038483540@newsletter
-                ServerIDs:
-                  type: array
-                  items:
-                    type: integer
-                    minimum: 1
-                  example: [42, 43]
-            example:
-              JID: 120363144038483540@newsletter
-              ServerIDs: [42, 43]
-      responses:
-        '200':
-          description: Posts marked as viewed
-        '400':
-          description: Invalid or missing JID or ServerIDs
         '401':
           description: Invalid user token
         '500':
@@ -1156,38 +1111,6 @@ paths:
           description: Invalid user token
         '500':
           description: No active session or WhatsApp rejected the operation
-  /group/stats:
-    get:
-      tags:
-        - Group
-      summary: Compute group activity statistics from retained history
-      description: Aggregates messages per sender, per day, and per message type, plus active and silent member counts from this instance's message history (requires history enabled). Also available in stdio as `group.stats`.
-      security:
-        - ApiKeyAuth: []
-      parameters:
-        - in: query
-          name: groupJID
-          required: true
-          description: Group JID (`120363...@g.us` or numeric ID).
-          schema:
-            type: string
-        - in: query
-          name: days
-          required: false
-          schema:
-            type: integer
-            minimum: 1
-            maximum: 365
-            default: 30
-      responses:
-        '200':
-          description: Group statistics returned
-        '400':
-          description: Invalid groupJID or days parameter
-        '401':
-          description: Invalid user token
-        '500':
-          description: No active session or database error
   /webhook:
     get:
       tags:
@@ -3096,8 +3019,10 @@ paths:
       tags: [Group]
       summary: Compute group activity from retained history
       description: |
-        Stdio method group.stats accepts the same parameters. Unattributed messages count
-        toward totals by day and type without affecting sender or silent member counts.
+        Aggregates retained history by sender, day and message type, with active
+        sender and silent member counts. Requires history to be enabled.
+        Messages without a sender count toward daily and type totals only.
+        The stdio method `group.stats` accepts the same parameters.
       security: [{ApiKeyAuth: []}]
       parameters:
         - in: query
@@ -3127,6 +3052,8 @@ paths:
                         type: boolean
                         description: "True when only the newest 200,000 matching history rows were used. Omitted otherwise."
         '400': {description: "Invalid group JID, days or time zone"}
+        '401': {description: Invalid user token}
+        '500': {description: No active session or database error}
   /group/create:
     post:
       tags:
