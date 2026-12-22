@@ -3,15 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-resty/resty/v2"
 	"github.com/gorilla/mux"
+	"github.com/jmoiron/sqlx"
 )
 
 func TestGetHistoryDisabledDoesNotEvictCachedWebhookAndHMAC(t *testing.T) {
@@ -114,6 +118,7 @@ func TestEditUserTokenRotationUpdatesLiveSessionAndDeliversWebhooks(t *testing.T
 	t.Cleanup(func() {
 		deleteCachedUserInfo(oldToken)
 		deleteCachedUserInfo(newToken)
+		deleteCachedUserInfo("rotate-live-third")
 	})
 
 	createBody := `{"name":"RotateUser","token":"` + oldToken + `","webhook":"` + hookSrv.URL + `","events":"All","hmacKey":"` + hmacSecret + `"}`
@@ -165,4 +170,138 @@ func TestEditUserTokenRotationUpdatesLiveSessionAndDeliversWebhooks(t *testing.T
 	case <-time.After(2 * time.Second):
 		t.Fatal("webhook was not delivered after live token rotation")
 	}
+	info, ok := mycli.currentUserInfo()
+	if !ok {
+		t.Fatal("missing initial settings")
+	}
+	key, err := base64.StdEncoding.DecodeString(info.Get("HmacKeyEncrypted"))
+	if err != nil || len(key) == 0 {
+		t.Fatal("missing initial key")
+	}
+	rotate := rotateOnMarshal(func() {
+		if code := rotateSessionToken(s, userID, "rotate-live-third"); code != http.StatusOK {
+			t.Fatalf("rotation status %d", code)
+		}
+		if _, err := s.db.Exec("UPDATE users SET name='Changed',webhook='',events='',hmac_key=NULL WHERE id=$1", userID); err != nil {
+			t.Fatal(err)
+		}
+	})
+	sendEventWithWebHook(mycli, map[string]interface{}{"type": "Connected", "event": rotate}, "")
+	select {
+	case hit := <-hits:
+		want, err := generateHmacSignature([]byte(hit.body), key)
+		if err != nil || hit.sig != want || !strings.Contains(hit.body, `"instanceName":"RotateUser"`) {
+			t.Fatal("webhook mixed settings from different rotations")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("event lost during rotation")
+	}
+}
+
+func rotateSessionToken(s *server, id, token string) int {
+	req := httptest.NewRequest(http.MethodPut, "/admin/users/"+id, bytes.NewBufferString(`{"token":"`+token+`"}`))
+	rec := httptest.NewRecorder()
+	s.EditUser()(rec, mux.SetURLVars(req, map[string]string{"id": id}))
+	return rec.Code
+}
+
+func TestLiveSessionRejectsReassignedToken(t *testing.T) {
+	s := makeTestServer(t)
+	const token = "reassigned-test"
+	t.Cleanup(func() { deleteCachedUserInfo(token) })
+	_, err := s.db.Exec("INSERT INTO users(id,name,token,webhook,events) VALUES('other','Other',$1,'https://example.org/other','All')", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := &MyClient{userID: "original", token: token, s: s, db: s.db}
+	for _, phase := range []string{"cold", "warm"} {
+		if _, ok := stale.currentUserInfo(); ok {
+			t.Fatalf("%s lookup returned another user's settings", phase)
+		}
+		owner, ok, err := s.cachedUserInfo(context.Background(), token)
+		if err != nil || !ok || owner.Get("Id") != "other" {
+			t.Fatal("expected cache owned by other user")
+		}
+		if updateCachedQRCode(token, stale.userID, "late-update") {
+			t.Fatal("stale session changed another user's QR")
+		}
+	}
+}
+
+func TestLiveSessionRegistrationAfterRotation(t *testing.T) {
+	s := makeTestServer(t)
+	const id = "late-registration"
+	const old = "late-registration-old"
+	const next = "late-registration-next"
+	t.Cleanup(func() { clientManager.DeleteMyClient(id); deleteCachedUserInfo(old); deleteCachedUserInfo(next) })
+	if _, err := s.db.Exec("INSERT INTO users(id,name,token) VALUES($1,'Original',$2)", id, old); err != nil {
+		t.Fatal(err)
+	}
+	c := &MyClient{userID: id, token: old, s: s, db: s.db}
+	if code := rotateSessionToken(s, id, next); code != http.StatusOK {
+		t.Fatalf("rotation status %d", code)
+	}
+	if _, err := s.db.Exec("INSERT INTO users(id,name,token) VALUES('other','Other',$1)", old); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.registerLiveClient(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	info, ok := c.currentUserInfo()
+	if !ok || info.Get("Id") != id || c.getToken() != next || clientManager.GetMyClient(id) != c {
+		t.Fatal("registration did not use the committed token")
+	}
+}
+
+func TestConcurrentLiveSessionRotations(t *testing.T) {
+	historyDrivers(t, func(t *testing.T, db *sqlx.DB) {
+		if err := initializeSchema(db); err != nil {
+			t.Fatal(err)
+		}
+		if db.DriverName() == "sqlite" {
+			db.SetMaxOpenConns(1)
+		}
+		s := &server{db: db}
+		const id = "concurrent-rotation"
+		if _, err := s.db.Exec("INSERT INTO users(id,name,token) VALUES($1,'Original','rotation-start')", id); err != nil {
+			t.Fatal(err)
+		}
+		c := &MyClient{userID: id, s: s, db: s.db}
+		if err := s.registerLiveClient(context.Background(), c); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { clientManager.DeleteMyClient(id); invalidateCachedUserInfo(id) })
+		for round := range 8 {
+			start := make(chan struct{})
+			results := make(chan int, 4)
+			for i := range cap(results) {
+				go func() {
+					<-start
+					results <- rotateSessionToken(s, id, fmt.Sprintf("rotation-%d-%d", round, i))
+				}()
+			}
+			close(start)
+			for range cap(results) {
+				if status := <-results; status != http.StatusOK {
+					t.Errorf("rotation status %d", status)
+				}
+			}
+			var committed string
+			if err := s.db.Get(&committed, "SELECT token FROM users WHERE id=$1", id); err != nil {
+				t.Fatal(err)
+			}
+			info, ok := c.currentUserInfo()
+			if !ok || info.Get("Id") != id || c.getToken() != committed || info.Get("Token") != committed {
+				t.Fatal("session and committed credential diverged")
+			}
+		}
+	})
+}
+
+// Rotate after subscription and URL selection, before signing the payload.
+type rotateOnMarshal func()
+
+func (rotate rotateOnMarshal) MarshalJSON() ([]byte, error) {
+	rotate()
+	return []byte(`"alive"`), nil
 }

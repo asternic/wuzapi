@@ -6004,6 +6004,26 @@ func (s *server) AddUser() http.HandlerFunc {
 	}
 }
 
+// Serialize the database write and live credential change with registration
+// and other rotations for this user. No network delivery runs under this lock.
+func (s *server) applyUserEdit(userID, token, query string, args []interface{}) error {
+	if token != "" {
+		mu := sessionTokenLock(userID)
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	if _, err := s.db.Exec(query, args...); err != nil {
+		return err
+	}
+	if token != "" {
+		invalidateCachedUserInfo(userID)
+		if live := clientManager.GetMyClient(userID); live != nil {
+			live.token = token
+		}
+	}
+	return nil
+}
+
 // Edit user
 func (s *server) EditUser() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -6185,7 +6205,7 @@ func (s *server) EditUser() http.HandlerFunc {
 		args = append(args, userID)
 
 		// Execute the update
-		if _, err := s.db.Exec(query, args...); err != nil {
+		if err := s.applyUserEdit(userID, user.Token, query, args); err != nil {
 			if isUserTokenConflict(err) {
 				s.respondAdminError(w, http.StatusConflict, "user with this token already exists")
 				return
@@ -6221,12 +6241,7 @@ func (s *server) EditUser() http.HandlerFunc {
 			}
 		}
 
-		if user.Token != "" {
-			invalidateCachedUserInfo(userID)
-			if liveClient := clientManager.GetMyClient(userID); liveClient != nil {
-				liveClient.setToken(user.Token)
-			}
-		} else {
+		if user.Token == "" {
 			var currentToken string
 			if err := s.db.Get(&currentToken, "SELECT token FROM users WHERE id = $1", userID); err != nil {
 				log.Error().Err(err).Str("userID", userID).Msg("Failed to find cache entry after edit")
@@ -6255,7 +6270,7 @@ func (s *server) EditUser() http.HandlerFunc {
 						fields[key] = value
 					}
 				}
-				updateCachedUserInfo(currentToken, fields)
+				updateOwnedUserInfo(currentToken, userID, fields)
 			}
 		}
 
@@ -7093,7 +7108,7 @@ func (s *server) GetHistory() http.HandlerFunc {
 				log.Info().Str("userId", txtid).Int("newHistoryLimit", newHistoryLimit).Msg("Fresh DB lookup result")
 				if newHistoryLimit > 0 {
 					historyLimit = newHistoryLimit
-					updateCachedUserInfo(token, map[string]string{"History": strconv.Itoa(newHistoryLimit)})
+					updateOwnedUserInfo(token, txtid, map[string]string{"History": strconv.Itoa(newHistoryLimit)})
 					log.Info().Str("userId", txtid).Int("historyLimit", historyLimit).Msg("Using fresh history value from DB")
 				}
 			}
@@ -7887,7 +7902,13 @@ func (s *server) publishSentMessageEvent(token, userID, txtid string, recipient 
 	}
 
 	// Publish directly to RabbitMQ (bypassing subscription check for sent messages)
-	go publishEventToRabbit(jsonData, token, userID)
+	instance := ""
+	if cached, ok := userinfocache.Get(token); ok {
+		if info, ok := cached.(Values); ok && info.Get("Id") == userID {
+			instance = info.Get("Name")
+		}
+	}
+	go publishEventToRabbit(jsonData, instance, userID)
 
 	// Deliver the same message to the user's webhook as a SendMessage event.
 	// Opt-in: only users subscribed to SendMessage (or All) receive it, so the

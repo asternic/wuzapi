@@ -149,12 +149,13 @@ func deliverMediaHook(ctx context.Context, target, userID string, key []byte, ev
 		log.Error().Err(publishErr).Msg("Failed to publish media error")
 	}
 }
-func sendMediaEvent(mycli *MyClient, postmap map[string]interface{}, userURL string) {
-	instance := ""
-	var key []byte
-	if info, ok := mycli.currentUserInfo(); ok {
-		instance = info.Get("Name")
-		key, _ = base64.StdEncoding.DecodeString(info.Get("HmacKeyEncrypted"))
+func sendMediaEvent(mycli *MyClient, postmap map[string]interface{}, info Values) {
+	userURL := info.Get("Webhook")
+	instance := info.Get("Name")
+	key, err := base64.StdEncoding.DecodeString(info.Get("HmacKeyEncrypted"))
+	if err != nil {
+		log.Error().Err(err).Msg("Failed to decode media HMAC key")
+		return
 	}
 	event, err := prepareMediaJSON(postmap)
 	if err != nil {
