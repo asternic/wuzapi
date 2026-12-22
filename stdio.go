@@ -491,11 +491,11 @@ func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
 	case "user.pn":
 		httpMethod = "GET"
 		lid, ok := req.Params["lid"].(string)
-		if !ok || lid == "" {
+		if !ok || !validateSinglePathSegment(lid) || !validPNLookupLID.MatchString(lid) {
 			ss.sendError(req.ID, 400, "missing or invalid lid parameter")
 			return
 		}
-		httpPath = "/user/pn/" + lid
+		httpPath = "/user/pn/" + url.PathEscape(lid)
 
 	// Status
 	case "status.set.text":

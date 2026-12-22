@@ -7458,52 +7458,6 @@ func (s *server) RejectCall() http.HandlerFunc {
 	}
 }
 
-// GetUserPN retrieves the phone-number JID (PN) for a given LID/JID
-func (s *server) GetUserPN() http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		txtid := r.Context().Value("userinfo").(Values).Get("Id")
-
-		client := clientManager.GetWhatsmeowClient(txtid)
-		if client == nil {
-			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
-			return
-		}
-
-		vars := mux.Vars(r)
-		lidParam := vars["lid"]
-		if lidParam == "" {
-			s.Respond(w, r, http.StatusBadRequest, errors.New("missing lid parameter"))
-			return
-		}
-
-		lid, ok := parseJID(lidParam)
-		if !ok {
-			s.Respond(w, r, http.StatusBadRequest, errors.New("invalid lid format"))
-			return
-		}
-
-		ctx := context.Background()
-		pn, err := getCachedPNForLID(ctx, client, lid)
-		if err != nil {
-			log.Error().Err(err).Str("lid", lidParam).Msg("Failed to get phone-number JID for LID")
-			s.Respond(w, r, http.StatusNotFound, errors.New(fmt.Sprintf("phone-number JID not found for this lid: %v", err)))
-			return
-		}
-
-		response := map[string]interface{}{
-			"lid": lid.String(),
-			"pn":  pn.String(),
-		}
-
-		responseJson, err := json.Marshal(response)
-		if err != nil {
-			s.Respond(w, r, http.StatusInternalServerError, err)
-		} else {
-			s.Respond(w, r, http.StatusOK, string(responseJson))
-		}
-	}
-}
-
 // GetUserLID retrieves the Local ID (LID) for a given JID/Phone Number
 func (s *server) GetUserLID() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

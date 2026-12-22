@@ -1576,6 +1576,51 @@ paths:
             application/json:
               schema:
                 example: { "code": 200, "data": { "Details": "User unblocked", "JID": "5491155553935@s.whatsapp.net", "Blocklist": [], "DHash": "1234567891" }, "success": true }
+  /user/pn/{lid}:
+    get:
+      tags: [User]
+      summary: Temporary phone lookup for legacy integrations
+      description: |
+        Temporary compatibility endpoint. WhatsApp may stop providing numbers and this endpoint may be removed. Support full LIDs natively.
+        The current session must have received a primary LID and matching phone JID in live WhatsApp message metadata. The shared store alone is insufficient.
+        Each client retains up to 4,096 pairs in memory until replacement, logout, pairing or restart. No network lookup is performed.
+        Stdio uses `user.pn` with `params.token` and `params.lid`.
+      parameters:
+        - name: lid
+          in: path
+          required: true
+          description: Numeric LID with its full server suffix
+          schema:
+            type: string
+            pattern: '^[0-9]+@lid$'
+            example: "456@lid"
+      security:
+        - ApiKeyAuth: []
+      responses:
+        '200':
+          description: Phone JID available to this session
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, success, data]
+                properties:
+                  code: {type: integer, example: 200}
+                  success: {type: boolean, example: true}
+                  data:
+                    type: object
+                    required: [lid, pn]
+                    properties:
+                      lid: {type: string, example: "456@lid"}
+                      pn: {type: string, example: "123@s.whatsapp.net"}
+        '400':
+          description: Invalid LID format
+        '401':
+          description: Invalid or missing token
+        '404':
+          description: No matching phone number available to this session
+        '500':
+          description: Session or storage failure
   /user/blocklist:
     get:
       tags:
@@ -1631,46 +1676,6 @@ paths:
           description: Invalid or missing token
         404:
           description: User not found
-  /user/pn/{lid}:
-    get:
-      tags:
-        - User
-      summary: Get phone number JID for a LID
-      description: |
-        Returns the phone number **JID** (PN) associated with a given **LID**, the reverse of `/user/lid/{phone}`.
-        <br>Resolved from the session's local LID mapping, so only LIDs already known to the session can be found.
-      parameters:
-        - name: lid
-          in: path
-          required: true
-          description: LID in JID format
-          schema:
-            type: string
-            example: "1234567890@lid"
-      security:
-        - UserTokenAuth: []
-      responses:
-        200:
-          description: Phone number JID successfully retrieved
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  lid:
-                    type: string
-                    example: "1234567890@lid"
-                  pn:
-                    type: string
-                    example: "5511999999999@s.whatsapp.net"
-        400:
-          description: Invalid LID format
-        401:
-          description: Invalid or missing token
-        404:
-          description: No phone number known for this LID
-        500:
-          description: No active session
   /user/privacy:
     get:
       tags:

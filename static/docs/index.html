@@ -1489,6 +1489,13 @@
                 </div>
                 <h2 class="mb-0">User</h2>
             </div>
+            <div class="endpoint">
+                <h3><span class="method get">GET</span> <span class="path">/user/pn/{lid}</span></h3>
+                <p><strong>Temporary compatibility endpoint for legacy integrations.</strong> WhatsApp may stop providing phone numbers and this endpoint may be removed. Keep the complete LID for replies.</p>
+                <p>Use a user token and a numeric LID such as <code>456@lid</code>. Only matching pairs received in live WhatsApp message metadata by this session qualify. The shared store alone cannot authorize access. Each client keeps up to 4,096 observations in memory, cleared on replacement, logout, pairing or restart.</p>
+                <pre><code class="language-json">{"code":200,"success":true,"data":{"lid":"456@lid","pn":"123@s.whatsapp.net"}}</code></pre>
+                <p>Stdio uses <code>user.pn</code> with <code>params.token</code> and <code>params.lid</code>. Invalid LIDs return 400, invalid credentials 401, unavailable mappings 404 and session or storage failures 500.</p>
+            </div>
             <p>With <code>WUZAPI_SKIP_CONTACTS=true</code> or <code>-skipcontacts</code>, <code>GET /user/contacts</code> returns an empty contact map. Existing rows are retained. Status broadcasts to all contacts or a contact-exclusion list cannot resolve recipients from that discarded address book and may reach only the linked account; keep contact storage enabled for those audiences. Live message names and external event delivery are not redacted by this option.</p>
             <p>Endpoints to get information about users and manage presence.</p>
 

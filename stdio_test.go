@@ -842,22 +842,9 @@ func TestRouteUserPNRequest(t *testing.T) {
 	}).toJSON(t)
 	pnResponse := executeRequest(t, s, pnRequest)
 
-	expected := map[string]interface{}{
-		"jsonrpc": "2.0",
-		"id":      "pn-001",
-	}
-	if diff := compareJSON(expected, pnResponse); diff != "" {
-		t.Errorf("Response mismatch:\n%s", diff)
-	}
-
-	if pnResponse["result"] == nil && pnResponse["error"] == nil {
-		t.Errorf("Expected either result or error field")
-	}
-
-	if errData, ok := pnResponse["error"].(map[string]interface{}); ok {
-		if msg, ok := errData["message"].(string); ok && strings.Contains(strings.ToLower(msg), "missing or invalid lid parameter") {
-			t.Fatalf("unexpected parameter validation failure for user.pn: %s", msg)
-		}
+	rpcErr := assertJSONRPC20Error(t, pnResponse, "pn-001", 500)
+	if rpcErr["message"] != "no session" {
+		t.Fatalf("expected registered endpoint without session: %v", rpcErr)
 	}
 }
 
