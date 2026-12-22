@@ -13,6 +13,7 @@ import (
 	"image"
 	"image/jpeg"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -322,6 +323,8 @@ func (s *server) Disconnect() http.HandlerFunc {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("could not update users table"))
 			return
 		}
+		release := reserveDisconnect(txtid)
+		defer release()
 		// Read the reservation after synchronizing with an in-progress startup.
 		_, running := getKillChannel(txtid)
 		client := clientManager.GetWhatsmeowClient(txtid)
@@ -330,8 +333,14 @@ func (s *server) Disconnect() http.HandlerFunc {
 			return
 		}
 		if running || waiting || (client != nil && client.IsConnected()) {
-			clientManager.stopSocketRecovery(txtid, false)
-			//if clientManager.GetWhatsmeowClient(txtid).IsLoggedIn() == true {
+			// Finish all client operations before the database write. A delayed
+			// response must never look up and stop a replacement by user ID.
+			clientManager.DeleteWhatsmeowClient(txtid)
+			if running {
+				signalKill(txtid)
+			} else {
+				clientManager.stopSocketRecovery(txtid, true)
+			}
 			log.Info().Str("jid", jid).Msg("Disconnection successfull")
 			// Preserve event subscriptions by default; pass ?clear=true to also
 			// reset them on disconnect (issue #305).
@@ -345,15 +354,12 @@ func (s *server) Disconnect() http.HandlerFunc {
 			} else {
 				log.Info().Str("txtid", txtid).Bool("clearedEvents", clearEvents).Msg("Update DB on disconnection")
 				if clearEvents {
-					updateCachedUserInfo(token, map[string]string{"Events": ""})
+					updateOwnedUserInfo(token, txtid, map[string]string{"Events": ""})
 				}
 			}
 
 			response := map[string]interface{}{"Details": "Disconnected"}
 			responseJson, err := json.Marshal(response)
-
-			clientManager.DeleteWhatsmeowClient(txtid)
-			signalKill(txtid)
 
 			if err != nil {
 				s.Respond(w, r, http.StatusInternalServerError, err)
@@ -653,13 +659,13 @@ func (s *server) Logout() http.HandlerFunc {
 		jid := r.Context().Value("userinfo").(Values).Get("Jid")
 
 		client := clientManager.GetWhatsmeowClient(txtid)
-		clientManager.stopSocketRecovery(txtid, false)
 		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		} else {
 			if client.IsLoggedIn() == true &&
 				client.IsConnected() == true {
+				clientManager.stopSocketRecovery(txtid, false)
 				err := client.Logout(context.Background())
 				if err != nil {
 					log.Error().Str("jid", jid).Msg("Could not perform logout")
@@ -709,7 +715,8 @@ func (s *server) PairPhone() http.HandlerFunc {
 
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -729,14 +736,14 @@ func (s *server) PairPhone() http.HandlerFunc {
 
 		log.Info().Str("user_id", txtid).Msg("Requesting WhatsApp phone pairing code")
 
-		isLoggedIn := clientManager.GetWhatsmeowClient(txtid).IsLoggedIn()
+		isLoggedIn := client.IsLoggedIn()
 		if isLoggedIn {
 			log.Error().Msg(fmt.Sprintf("%s", "already paired"))
 			s.Respond(w, r, http.StatusBadRequest, errors.New("already paired"))
 			return
 		}
 
-		linkingCode, err := clientManager.GetWhatsmeowClient(txtid).PairPhone(context.Background(), t.Phone, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+		linkingCode, err := client.PairPhone(context.Background(), t.Phone, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
 		if err != nil {
 			log.Error().Err(err).Str("user_id", txtid).Msg("Failed to request WhatsApp phone pairing code")
 			s.Respond(w, r, http.StatusBadRequest, err)
@@ -809,7 +816,7 @@ func (s *server) passkeyResponseHandler(send func(context.Context, *whatsmeow.Cl
 	return func(w http.ResponseWriter, r *http.Request) {
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		state := getAndConsumePendingPasskey(txtid)
+		state := peekPendingPasskey(txtid)
 		if state == nil || state.Request == nil {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("no pending passkey request"))
 			return
@@ -819,20 +826,22 @@ func (s *server) passkeyResponseHandler(send func(context.Context, *whatsmeow.Cl
 		var t passkeyResponseStruct
 		err := decoder.Decode(&t)
 		if err != nil {
-			storePendingPasskey(txtid, state) // put it back so user can retry
 			s.Respond(w, r, http.StatusBadRequest, errors.New("could not decode Payload"))
 			return
 		}
 
 		if t.Response == nil {
-			storePendingPasskey(txtid, state) // put it back
 			s.Respond(w, r, http.StatusBadRequest, errors.New("missing response in Payload"))
 			return
 		}
 
 		if state.Client == nil {
-			storePendingPasskey(txtid, state) // put it back
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("passkey client unavailable"))
+			return
+		}
+
+		if !consumePendingPasskey(txtid, state) {
+			s.Respond(w, r, http.StatusBadRequest, errors.New("passkey request is no longer pending"))
 			return
 		}
 
@@ -852,9 +861,6 @@ func (s *server) passkeyResponseHandler(send func(context.Context, *whatsmeow.Cl
 }
 
 // PasskeyConfirm confirms the passkey pairing code was shown to the user.
-// Unlike PasskeyResponse, this uses peek (non-consuming read) because the
-// confirmation step does not require exclusive ownership of the state — the
-// state is only removed after a successful SendPasskeyConfirmation call.
 func (s *server) PasskeyConfirm() http.HandlerFunc {
 	return s.passkeyConfirmHandler(func(ctx context.Context, client *whatsmeow.Client) error {
 		return client.SendPasskeyConfirmation(ctx)
@@ -866,7 +872,18 @@ func (s *server) passkeyConfirmHandler(send func(context.Context, *whatsmeow.Cli
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
 		state := peekPendingPasskey(txtid)
-		if state == nil || state.Client == nil {
+		// Bodyless requests remain valid for existing webhook clients. The
+		// dashboard binds its approval to the exact code shown to the user.
+		var payload struct {
+			Code *string `json:"code"`
+		}
+		if r.ContentLength != 0 && json.NewDecoder(r.Body).Decode(&payload) != nil {
+			s.Respond(w, r, http.StatusBadRequest, errors.New("invalid confirmation payload"))
+			return
+		}
+		if state == nil || state.Confirmation == nil ||
+			(payload.Code != nil && *payload.Code != state.Confirmation.Code) ||
+			!beginPasskeyConfirmation(txtid, state) {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("no pending passkey confirmation"))
 			return
 		}
@@ -875,14 +892,12 @@ func (s *server) passkeyConfirmHandler(send func(context.Context, *whatsmeow.Cli
 		defer cancel()
 
 		err := send(ctx, state.Client)
+		endPasskeyConfirmation(txtid, state, err == nil)
 		if err != nil {
 			log.Error().Err(err).Str("userID", txtid).Msg("Failed to send passkey confirmation")
 			s.Respond(w, r, http.StatusInternalServerError, err)
 			return
 		}
-
-		// Now consume the state — the confirmation was sent successfully.
-		deletePendingPasskey(txtid)
 
 		log.Info().Str("userID", txtid).Msg("Passkey confirmation sent successfully")
 		s.Respond(w, r, http.StatusOK, `{"status":"passkey_confirmed"}`)
@@ -894,6 +909,7 @@ func (s *server) GetPasskeyStatus() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
+		w.Header().Set("Cache-Control", "no-store")
 		pk := peekPendingPasskey(txtid)
 		response := map[string]interface{}{
 			"passkeyPending": pk != nil && pk.Request != nil,
@@ -903,6 +919,11 @@ func (s *server) GetPasskeyStatus() http.HandlerFunc {
 			response["publicKey"] = pk.Request.PublicKey
 		}
 
+		client := clientManager.GetWhatsmeowClient(txtid)
+		response["loggedIn"] = client != nil && client.IsLoggedIn()
+		if pk != nil && pk.Confirmation != nil {
+			response["confirmationCode"] = pk.Confirmation.Code
+		}
 		responseJson, err := json.Marshal(response)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, err)
@@ -946,10 +967,10 @@ func (s *server) GetStatus() http.HandlerFunc {
 			"region":         "",
 			"bucket":         "",
 			"access_key":     "***",
-			"path_style":     false,
+			"path_style":     true,
 			"public_url":     "",
-			"media_delivery": "",
-			"retention_days": 0,
+			"media_delivery": "base64",
+			"retention_days": 30,
 		}
 		hmacConfigured := false
 
@@ -968,10 +989,10 @@ func (s *server) GetStatus() http.HandlerFunc {
 			       COALESCE(s3_endpoint, ''),
 			       COALESCE(s3_region, ''),
 			       COALESCE(s3_bucket, ''),
-			       COALESCE(s3_path_style, false),
+			       COALESCE(s3_path_style, true),
 			       COALESCE(s3_public_url, ''),
-			       COALESCE(media_delivery, ''),
-			       COALESCE(s3_retention_days, 0),
+			       COALESCE(NULLIF(media_delivery, ''), 'base64'),
+			       COALESCE(s3_retention_days, 30),
 			       hmac_key
 			FROM users WHERE id = $1`, txtid).Scan(
 			&proxyURL, &proxyPoolID, &webhookUseProxy,
@@ -988,10 +1009,14 @@ func (s *server) GetStatus() http.HandlerFunc {
 			s3Config["media_delivery"] = s3MediaDelivery
 			s3Config["retention_days"] = s3RetentionDays
 			hmacConfigured = len(hmacKey) > 0
-		} else if err != sql.ErrNoRows {
-			log.Warn().Err(err).Str("user_id", txtid).Msg("Failed to query user config for status")
+		} else {
+			if err != sql.ErrNoRows {
+				log.Warn().Err(err).Str("user_id", txtid).Msg("Failed to query user config for status")
+			}
+			proxyURL = userInfo.Get("Proxy")
 		}
-		proxyConfig := proxyConfigResponse(proxyURL, webhookUseProxy)
+		maskedProxyURL := maskProxyURL(proxyURL)
+		proxyConfig := proxyConfigResponse(maskedProxyURL, webhookUseProxy)
 
 		var daysToSyncHistory int
 		if err := s.db.Get(&daysToSyncHistory, s.db.Rebind("SELECT COALESCE(days_to_sync_history, 0) FROM users WHERE id = ?"), txtid); err != nil {
@@ -1001,7 +1026,8 @@ func (s *server) GetStatus() http.HandlerFunc {
 
 		passkeyPending := false
 		var publicKey interface{} = nil
-		if pk := peekPendingPasskey(txtid); pk != nil && pk.Request != nil {
+		pk := peekPendingPasskey(txtid)
+		if pk != nil && pk.Request != nil {
 			passkeyPending = true
 			publicKey = pk.Request.PublicKey
 		}
@@ -1015,7 +1041,7 @@ func (s *server) GetStatus() http.HandlerFunc {
 			"jid":                  jid,
 			"webhook":              userInfo.Get("Webhook"),
 			"events":               userInfo.Get("Events"),
-			"proxy_url":            userInfo.Get("Proxy"),
+			"proxy_url":            maskedProxyURL,
 			"proxy_pool_id":        proxyPoolID,
 			"qrcode":               userInfo.Get("Qrcode"),
 			"passkeyPending":       passkeyPending,
@@ -1026,6 +1052,7 @@ func (s *server) GetStatus() http.HandlerFunc {
 			"s3_config":            s3Config,
 			"hmac_configured":      hmacConfigured,
 		}
+		response["passkeyConfirmationPending"] = pk != nil && pk.Confirmation != nil
 		addStartupPending(response, txtid)
 		responseJson, err := json.Marshal(response)
 		if err != nil {
@@ -1058,7 +1085,8 @@ func (s *server) SendDocument() http.HandlerFunc {
 		msgid := ""
 		var resp whatsmeow.SendResponse
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -1087,7 +1115,7 @@ func (s *server) SendDocument() http.HandlerFunc {
 			return
 		}
 
-		recipient, err := validateMessageFields(r.Context(), clientManager.GetWhatsmeowClient(txtid), t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
 		if err != nil {
 			log.Error().Msg(fmt.Sprintf("%s", err))
 			s.Respond(w, r, http.StatusBadRequest, err)
@@ -1095,7 +1123,7 @@ func (s *server) SendDocument() http.HandlerFunc {
 		}
 
 		if t.Id == "" {
-			msgid = clientManager.GetWhatsmeowClient(txtid).GenerateMessageID()
+			msgid = client.GenerateMessageID()
 		} else {
 			msgid = t.Id
 		}
@@ -1124,7 +1152,7 @@ func (s *server) SendDocument() http.HandlerFunc {
 			t.MimeType = documentMimeType(media.DeclaredMIME, t.FileName, sniffed)
 		}
 
-		uploaded, err = uploadMediaTo(r.Context(), clientManager.GetWhatsmeowClient(txtid), recipient, media, whatsmeow.MediaDocument)
+		uploaded, err = uploadMediaTo(r.Context(), client, recipient, media, whatsmeow.MediaDocument)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("failed to upload file: %v", err)))
 			return
@@ -1161,7 +1189,7 @@ func (s *server) SendDocument() http.HandlerFunc {
 				}
 			}
 		}
-		mentions, err := resolveAllMentions(r.Context(), recipient, t.ContextInfo.MentionedJID, t.Caption, t.MentionAll, clientManager.GetWhatsmeowClient(txtid).GetGroupInfo)
+		mentions, err := resolveAllMentions(r.Context(), recipient, t.ContextInfo.MentionedJID, t.Caption, t.MentionAll, client.GetGroupInfo)
 		if err != nil {
 			s.Respond(w, r, http.StatusBadRequest, err)
 			return
@@ -1180,7 +1208,7 @@ func (s *server) SendDocument() http.HandlerFunc {
 			msg.DocumentMessage.ContextInfo.IsForwarded = proto.Bool(true)
 		}
 
-		resp, err = sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid), context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid, MediaHandle: uploaded.Handle})
+		resp, err = sendMessageWithRecovery(txtid, client, context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid, MediaHandle: uploaded.Handle})
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("Error sending message: %v", err)))
 			return
@@ -1252,7 +1280,7 @@ func (s *server) SendAudio() http.HandlerFunc {
 			return
 		}
 
-		recipient, err := validateMessageFields(r.Context(), clientManager.GetWhatsmeowClient(txtid), t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
 		if err != nil {
 			log.Error().Msg(fmt.Sprintf("%s", err))
 			s.Respond(w, r, http.StatusBadRequest, err)
@@ -1447,7 +1475,8 @@ func (s *server) SendImage() http.HandlerFunc {
 		msgid := ""
 		var resp whatsmeow.SendResponse
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -1470,7 +1499,7 @@ func (s *server) SendImage() http.HandlerFunc {
 			return
 		}
 
-		recipient, err := validateMessageFields(r.Context(), clientManager.GetWhatsmeowClient(txtid), t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
 		if err != nil {
 			log.Error().Msg(fmt.Sprintf("%s", err))
 			s.Respond(w, r, http.StatusBadRequest, err)
@@ -1478,7 +1507,7 @@ func (s *server) SendImage() http.HandlerFunc {
 		}
 
 		if t.Id == "" {
-			msgid = clientManager.GetWhatsmeowClient(txtid).GenerateMessageID()
+			msgid = client.GenerateMessageID()
 		} else {
 			msgid = t.Id
 		}
@@ -1504,7 +1533,7 @@ func (s *server) SendImage() http.HandlerFunc {
 			return
 		}
 
-		uploaded, err = uploadMediaTo(r.Context(), clientManager.GetWhatsmeowClient(txtid), recipient, media, whatsmeow.MediaImage)
+		uploaded, err = uploadMediaTo(r.Context(), client, recipient, media, whatsmeow.MediaImage)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("failed to upload file: %v", err)))
 			return
@@ -1553,7 +1582,7 @@ func (s *server) SendImage() http.HandlerFunc {
 			}
 		}
 
-		mentions, err := resolveAllMentions(r.Context(), recipient, t.ContextInfo.MentionedJID, t.Caption, t.MentionAll, clientManager.GetWhatsmeowClient(txtid).GetGroupInfo)
+		mentions, err := resolveAllMentions(r.Context(), recipient, t.ContextInfo.MentionedJID, t.Caption, t.MentionAll, client.GetGroupInfo)
 		if err != nil {
 			s.Respond(w, r, http.StatusBadRequest, err)
 			return
@@ -1572,7 +1601,7 @@ func (s *server) SendImage() http.HandlerFunc {
 			msg.ImageMessage.ContextInfo.IsForwarded = proto.Bool(true)
 		}
 
-		resp, err = sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid), context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid, MediaHandle: uploaded.Handle})
+		resp, err = sendMessageWithRecovery(txtid, client, context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid, MediaHandle: uploaded.Handle})
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("Error sending message: %v", err)))
 			return
@@ -1622,7 +1651,8 @@ func (s *server) SendSticker() http.HandlerFunc {
 		msgid := ""
 		var resp whatsmeow.SendResponse
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -1645,7 +1675,7 @@ func (s *server) SendSticker() http.HandlerFunc {
 			return
 		}
 
-		recipient, err := validateMessageFields(r.Context(), clientManager.GetWhatsmeowClient(txtid), t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
 		if err != nil {
 			log.Error().Msg(fmt.Sprintf("%s", err))
 			s.Respond(w, r, http.StatusBadRequest, err)
@@ -1653,7 +1683,7 @@ func (s *server) SendSticker() http.HandlerFunc {
 		}
 
 		if t.Id == "" {
-			msgid = clientManager.GetWhatsmeowClient(txtid).GenerateMessageID()
+			msgid = client.GenerateMessageID()
 		} else {
 			msgid = t.Id
 		}
@@ -1685,7 +1715,7 @@ func (s *server) SendSticker() http.HandlerFunc {
 		}
 
 		defer processed.Close()
-		uploaded, err := uploadMediaTo(r.Context(), clientManager.GetWhatsmeowClient(txtid), recipient, processed, whatsmeow.MediaImage)
+		uploaded, err := uploadMediaTo(r.Context(), client, recipient, processed, whatsmeow.MediaImage)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("Failed to upload file: %v", err)))
 			return
@@ -1735,7 +1765,7 @@ func (s *server) SendSticker() http.HandlerFunc {
 			msg.StickerMessage.ContextInfo.IsForwarded = proto.Bool(true)
 		}
 
-		resp, err = sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid), context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid, MediaHandle: uploaded.Handle})
+		resp, err = sendMessageWithRecovery(txtid, client, context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid, MediaHandle: uploaded.Handle})
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("Error sending message: %v", err)))
 			return
@@ -1784,7 +1814,8 @@ func (s *server) SendVideo() http.HandlerFunc {
 		msgid := ""
 		var resp whatsmeow.SendResponse
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -1807,7 +1838,7 @@ func (s *server) SendVideo() http.HandlerFunc {
 			return
 		}
 
-		recipient, err := validateMessageFields(r.Context(), clientManager.GetWhatsmeowClient(txtid), t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
 		if err != nil {
 			log.Error().Msg(fmt.Sprintf("%s", err))
 			s.Respond(w, r, http.StatusBadRequest, err)
@@ -1815,7 +1846,7 @@ func (s *server) SendVideo() http.HandlerFunc {
 		}
 
 		if t.Id == "" {
-			msgid = clientManager.GetWhatsmeowClient(txtid).GenerateMessageID()
+			msgid = client.GenerateMessageID()
 		} else {
 			msgid = t.Id
 		}
@@ -1857,7 +1888,7 @@ func (s *server) SendVideo() http.HandlerFunc {
 			}
 		}
 
-		uploaded, err = uploadMediaTo(r.Context(), clientManager.GetWhatsmeowClient(txtid), recipient, media, whatsmeow.MediaVideo)
+		uploaded, err = uploadMediaTo(r.Context(), client, recipient, media, whatsmeow.MediaVideo)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("failed to upload file: %v", err)))
 			return
@@ -1905,7 +1936,7 @@ func (s *server) SendVideo() http.HandlerFunc {
 				}
 			}
 		}
-		mentions, err := resolveAllMentions(r.Context(), recipient, t.ContextInfo.MentionedJID, t.Caption, t.MentionAll, clientManager.GetWhatsmeowClient(txtid).GetGroupInfo)
+		mentions, err := resolveAllMentions(r.Context(), recipient, t.ContextInfo.MentionedJID, t.Caption, t.MentionAll, client.GetGroupInfo)
 		if err != nil {
 			s.Respond(w, r, http.StatusBadRequest, err)
 			return
@@ -1924,7 +1955,7 @@ func (s *server) SendVideo() http.HandlerFunc {
 			msg.VideoMessage.ContextInfo.IsForwarded = proto.Bool(true)
 		}
 
-		resp, err = sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid), context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid, MediaHandle: uploaded.Handle})
+		resp, err = sendMessageWithRecovery(txtid, client, context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid, MediaHandle: uploaded.Handle})
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("error sending message: %v", err)))
 			return
@@ -2836,7 +2867,8 @@ func (s *server) SendMessage() http.HandlerFunc {
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -2857,14 +2889,14 @@ func (s *server) SendMessage() http.HandlerFunc {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("missing Body in Payload"))
 			return
 		}
-		recipient, err := validateMessageFields(r.Context(), clientManager.GetWhatsmeowClient(txtid), t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
 		if err != nil {
 			log.Error().Msg(fmt.Sprintf("%s", err))
 			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
 		if t.Id == "" {
-			msgid = clientManager.GetWhatsmeowClient(txtid).GenerateMessageID()
+			msgid = client.GenerateMessageID()
 		} else {
 			msgid = t.Id
 		}
@@ -2890,7 +2922,7 @@ func (s *server) SendMessage() http.HandlerFunc {
 		// Upload the high-res thumbnail so clients render the large preview
 		// card; without these fields only the small inline thumbnail shows.
 		if len(og.HQImageData) > 0 {
-			uploaded, upErr := clientManager.GetWhatsmeowClient(txtid).Upload(r.Context(), og.HQImageData, whatsmeow.MediaLinkThumbnail)
+			uploaded, upErr := client.Upload(r.Context(), og.HQImageData, whatsmeow.MediaLinkThumbnail)
 			if upErr != nil {
 				log.Warn().Err(upErr).Str("url", url).Msg("Failed to upload link preview thumbnail, sending inline thumbnail only")
 			} else {
@@ -2928,7 +2960,7 @@ func (s *server) SendMessage() http.HandlerFunc {
 				QuotedMessage: qm,
 			}
 		}
-		mentions, err := resolveAllMentions(r.Context(), recipient, t.ContextInfo.MentionedJID, t.Body, t.MentionAll, clientManager.GetWhatsmeowClient(txtid).GetGroupInfo)
+		mentions, err := resolveAllMentions(r.Context(), recipient, t.ContextInfo.MentionedJID, t.Body, t.MentionAll, client.GetGroupInfo)
 		if err != nil {
 			s.Respond(w, r, http.StatusBadRequest, err)
 			return
@@ -2945,7 +2977,7 @@ func (s *server) SendMessage() http.HandlerFunc {
 			}
 			msg.ExtendedTextMessage.ContextInfo.IsForwarded = proto.Bool(true)
 		}
-		resp, err = sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid), context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid})
+		resp, err = sendMessageWithRecovery(txtid, client, context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid})
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("error sending message: %v", err)))
 			return
@@ -3115,9 +3147,9 @@ func (s *server) DeleteMessage() http.HandlerFunc {
 			return
 		}
 
-		recipient, ok := parseJID(t.Phone)
-		if !ok {
-			s.Respond(w, r, http.StatusBadRequest, errors.New("could not parse Phone"))
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, nil, nil)
+		if err != nil {
+			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
 
@@ -3170,7 +3202,8 @@ func (s *server) SendEditMessage() http.HandlerFunc {
 
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -3196,7 +3229,7 @@ func (s *server) SendEditMessage() http.HandlerFunc {
 			return
 		}
 
-		recipient, err := validateMessageFields(r.Context(), clientManager.GetWhatsmeowClient(txtid), t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, t.ContextInfo.StanzaID, t.ContextInfo.Participant)
 		if err != nil {
 			log.Error().Msg(fmt.Sprintf("%s", err))
 			s.Respond(w, r, http.StatusBadRequest, err)
@@ -3223,7 +3256,7 @@ func (s *server) SendEditMessage() http.HandlerFunc {
 				QuotedMessage: &waE2E.Message{Conversation: proto.String("")},
 			}
 		}
-		mentions, err := resolveAllMentions(r.Context(), recipient, t.ContextInfo.MentionedJID, t.Body, t.MentionAll, clientManager.GetWhatsmeowClient(txtid).GetGroupInfo)
+		mentions, err := resolveAllMentions(r.Context(), recipient, t.ContextInfo.MentionedJID, t.Body, t.MentionAll, client.GetGroupInfo)
 		if err != nil {
 			s.Respond(w, r, http.StatusBadRequest, err)
 			return
@@ -3235,8 +3268,8 @@ func (s *server) SendEditMessage() http.HandlerFunc {
 			msg.ExtendedTextMessage.ContextInfo.MentionedJID = jids
 		}
 
-		edit := clientManager.GetWhatsmeowClient(txtid).BuildEdit(recipient, msgid, msg)
-		resp, err = sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid), context.Background(), recipient, edit)
+		edit := client.BuildEdit(recipient, msgid, msg)
+		resp, err = sendMessageWithRecovery(txtid, client, context.Background(), recipient, edit)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("error sending edit message: %v", err)))
 			return
@@ -3619,6 +3652,39 @@ func (s *server) CheckUser() http.HandlerFunc {
 	}
 }
 
+// parseJID accepts arbitrary bare strings. Validate the numeric components
+// before whatsmeow can truncate an agent or device to its wire size.
+func parseUserInfoJID(raw string) (types.JID, bool) {
+	value := strings.TrimSpace(raw)
+	local, server, explicit := strings.Cut(value, "@")
+	local = strings.TrimPrefix(local, "+")
+	if explicit {
+		switch server {
+		case types.DefaultUserServer, types.LegacyUserServer, types.HiddenUserServer, types.HostedServer, types.HostedLIDServer, types.BotServer, types.MessengerServer, types.InteropServer:
+		default:
+			return types.EmptyJID, false
+		}
+		var device, agent string
+		var hasDevice, hasAgent bool
+		local, device, hasDevice = strings.Cut(local, ":")
+		if hasDevice {
+			if _, err := strconv.ParseUint(device, 10, 16); err != nil {
+				return types.EmptyJID, false
+			}
+		}
+		local, agent, hasAgent = strings.Cut(local, ".")
+		if hasAgent {
+			if _, err := strconv.ParseUint(agent, 10, 8); err != nil {
+				return types.EmptyJID, false
+			}
+		}
+	}
+	if !asciiDigits(local) {
+		return types.EmptyJID, false
+	}
+	return parseJID(value)
+}
+
 // Gets user information
 func (s *server) GetUser() http.HandlerFunc {
 
@@ -3634,7 +3700,8 @@ func (s *server) GetUser() http.HandlerFunc {
 
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -3653,14 +3720,15 @@ func (s *server) GetUser() http.HandlerFunc {
 		}
 
 		var jids []types.JID
-		for _, arg := range t.Phone {
-			jid, err := types.ParseJID(arg)
-			if err != nil {
+		for i, arg := range t.Phone {
+			jid, ok := parseUserInfoJID(arg)
+			if !ok {
+				s.Respond(w, r, http.StatusBadRequest, fmt.Errorf("invalid Phone[%d]", i))
 				return
 			}
 			jids = append(jids, jid)
 		}
-		resp, err := clientManager.GetWhatsmeowClient(txtid).GetUserInfo(context.Background(), jids)
+		resp, err := client.GetUserInfo(context.Background(), jids)
 
 		if err != nil {
 			msg := fmt.Sprintf("Failed to get user info: %v", err)
@@ -4173,7 +4241,8 @@ func (s *server) React() http.HandlerFunc {
 
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -4199,9 +4268,9 @@ func (s *server) React() http.HandlerFunc {
 			return
 		}
 
-		recipient, ok := parseJID(t.Phone)
-		if !ok {
-			s.Respond(w, r, http.StatusBadRequest, errors.New("could not parse Group JID"))
+		recipient, err := validateMessageFields(r.Context(), client, t.Phone, nil, nil)
+		if err != nil {
+			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
 
@@ -4247,7 +4316,7 @@ func (s *server) React() http.HandlerFunc {
 			},
 		}
 
-		resp, err = sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid), context.Background(), recipient, msg)
+		resp, err = sendMessageWithRecovery(txtid, client, context.Background(), recipient, msg)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("error sending message: %v", err)))
 			return
@@ -5202,7 +5271,8 @@ func (s *server) SetGroupPhoto() http.HandlerFunc {
 
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		client := clientManager.GetWhatsmeowClient(txtid)
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
@@ -5254,7 +5324,7 @@ func (s *server) SetGroupPhoto() http.HandlerFunc {
 			return
 		}
 
-		picture_id, err := clientManager.GetWhatsmeowClient(txtid).SetGroupPhoto(context.Background(), group, filedata)
+		picture_id, err := client.SetGroupPhoto(context.Background(), group, filedata)
 
 		if err != nil {
 			log.Error().Str("error", fmt.Sprintf("%v", err)).Msg("failed to set group photo")
@@ -5766,12 +5836,12 @@ func (s *server) ListUsers() http.HandlerFunc {
 				"region":         "",
 				"bucket":         "",
 				"access_key":     "***",
-				"path_style":     false,
+				"path_style":     true,
 				"public_url":     "",
-				"media_delivery": "",
-				"retention_days": 0,
+				"media_delivery": "base64",
+				"retention_days": 30,
 			}
-			err = s.db.QueryRow(`SELECT COALESCE(s3_enabled, false), COALESCE(s3_endpoint, ''), COALESCE(s3_region, ''), COALESCE(s3_bucket, ''), COALESCE(s3_path_style, false), COALESCE(s3_public_url, ''), COALESCE(media_delivery, ''), COALESCE(s3_retention_days, 0) FROM users WHERE id = $1`, user.Id).Scan(&s3Enabled, &s3Endpoint, &s3Region, &s3Bucket, &s3PathStyle, &s3PublicURL, &s3MediaDelivery, &s3RetentionDays)
+			err = s.db.QueryRow(`SELECT COALESCE(s3_enabled, false), COALESCE(s3_endpoint, ''), COALESCE(s3_region, ''), COALESCE(s3_bucket, ''), COALESCE(s3_path_style, true), COALESCE(s3_public_url, ''), COALESCE(NULLIF(media_delivery, ''), 'base64'), COALESCE(s3_retention_days, 30) FROM users WHERE id = $1`, user.Id).Scan(&s3Enabled, &s3Endpoint, &s3Region, &s3Bucket, &s3PathStyle, &s3PublicURL, &s3MediaDelivery, &s3RetentionDays)
 			if err == nil {
 				// Overwrite defaults with actual values if the query succeeded
 				s3Config["enabled"] = s3Enabled
@@ -5825,12 +5895,14 @@ func (s *server) AddUser() http.HandlerFunc {
 			Expiration        int          `json:"expiration,omitempty"`
 			Events            string       `json:"events,omitempty"`
 			ProxyConfig       *ProxyConfig `json:"proxyConfig,omitempty"`
-			S3Config          *S3Config    `json:"s3Config,omitempty"`
+			S3Config          S3Config     `json:"s3Config,omitempty"`
 			HmacKey           string       `json:"hmacKey,omitempty"`
 			History           int          `json:"history,omitempty"`
 			DaysToSyncHistory *int         `json:"days_to_sync_history,omitempty"`
 		}
 
+		// Decode over the defaults so explicit false and zero remain meaningful.
+		user.S3Config = S3Config{PathStyle: true, MediaDelivery: "base64", RetentionDays: 30}
 		if err := json.NewDecoder(r.Body).Decode(&user); err != nil {
 			log.Error().Err(err).Msg("Failed to decode user payload")
 			s.respondWithJSON(w, http.StatusBadRequest, map[string]interface{}{
@@ -5858,7 +5930,7 @@ func (s *server) AddUser() http.HandlerFunc {
 			return
 		}
 
-		log.Debug().Bool("proxy_config_provided", user.ProxyConfig != nil).Bool("s3_config_provided", user.S3Config != nil).Msg("Received user configuration")
+		log.Debug().Bool("proxy_config_provided", user.ProxyConfig != nil).Bool("s3_enabled", user.S3Config.Enabled).Msg("Received user configuration")
 
 		// Set defaults only if nil
 		if user.Events == "" {
@@ -5868,8 +5940,8 @@ func (s *server) AddUser() http.HandlerFunc {
 			user.ProxyConfig = &ProxyConfig{}
 		}
 		webhookUseProxy := resolveWebhookUseProxy(user.ProxyConfig.WebhookUseProxy)
-		if user.S3Config == nil {
-			user.S3Config = &S3Config{}
+		if user.S3Config.MediaDelivery == "" {
+			user.S3Config.MediaDelivery = "base64"
 		}
 		if user.Webhook == "" {
 			user.Webhook = ""
@@ -5951,7 +6023,7 @@ func (s *server) AddUser() http.HandlerFunc {
 		}
 
 		// Initialize S3Manager if necessary
-		if user.S3Config != nil && user.S3Config.Enabled {
+		if user.S3Config.Enabled {
 			s3Config := &S3Config{
 				Enabled:       user.S3Config.Enabled,
 				Endpoint:      user.S3Config.Endpoint,
@@ -6002,6 +6074,26 @@ func (s *server) AddUser() http.HandlerFunc {
 			"success": true,
 		})
 	}
+}
+
+// Serialize the database write and live credential change with registration
+// and other rotations for this user. No network delivery runs under this lock.
+func (s *server) applyUserEdit(userID, token, query string, args []interface{}) error {
+	if token != "" {
+		mu := sessionTokenLock(userID)
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	if _, err := s.db.Exec(query, args...); err != nil {
+		return err
+	}
+	if token != "" {
+		invalidateCachedUserInfo(userID)
+		if live := clientManager.GetMyClient(userID); live != nil {
+			live.token = token
+		}
+	}
+	return nil
 }
 
 // Edit user
@@ -6185,7 +6277,7 @@ func (s *server) EditUser() http.HandlerFunc {
 		args = append(args, userID)
 
 		// Execute the update
-		if _, err := s.db.Exec(query, args...); err != nil {
+		if err := s.applyUserEdit(userID, user.Token, query, args); err != nil {
 			if isUserTokenConflict(err) {
 				s.respondAdminError(w, http.StatusConflict, "user with this token already exists")
 				return
@@ -6221,9 +6313,7 @@ func (s *server) EditUser() http.HandlerFunc {
 			}
 		}
 
-		if user.Token != "" {
-			invalidateCachedUserInfo(userID)
-		} else {
+		if user.Token == "" {
 			var currentToken string
 			if err := s.db.Get(&currentToken, "SELECT token FROM users WHERE id = $1", userID); err != nil {
 				log.Error().Err(err).Str("userID", userID).Msg("Failed to find cache entry after edit")
@@ -6252,7 +6342,7 @@ func (s *server) EditUser() http.HandlerFunc {
 						fields[key] = value
 					}
 				}
-				updateCachedUserInfo(currentToken, fields)
+				updateOwnedUserInfo(currentToken, userID, fields)
 			}
 		}
 
@@ -6272,47 +6362,22 @@ func (s *server) DeleteUser() http.HandlerFunc {
 		vars := mux.Vars(r)
 		userID := vars["id"]
 
-		// Delete the user from the database
-		tx, err := s.db.Beginx()
-		var result sql.Result
-		if err == nil {
-			defer tx.Rollback()
-			result, err = tx.Exec(tx.Rebind("DELETE FROM users WHERE id=?"), userID)
-			if err == nil {
-				_, err = tx.Exec(tx.Rebind("DELETE FROM disappearing_chats WHERE user_id=?"), userID)
-			}
-			if err == nil {
-				err = tx.Commit()
-			}
-		}
-		if err != nil {
-			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
-				"code":    http.StatusInternalServerError,
-				"error":   "database error",
-				"success": false,
-			})
-			return
-		}
-
-		// Check if the user was deleted
-		rowsAffected, err := result.RowsAffected()
-		if err != nil {
-			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
-				"code":    http.StatusInternalServerError,
-				"error":   "Failed to verify deletion",
-				"success": false,
-			})
-			return
-		}
-		if rowsAffected == 0 {
+		// Only the explicit instance deletion routes remove message history.
+		err := s.deleteUserRecords(userID, false)
+		if errors.Is(err, sql.ErrNoRows) {
 			s.respondWithJSON(w, http.StatusNotFound, map[string]interface{}{
-				"code":    http.StatusNotFound,
-				"error":   "user not found",
-				"success": false,
+				"code": http.StatusNotFound, "error": "user not found", "success": false,
 				"details": fmt.Sprintf("No user found with ID: %s", userID),
 			})
 			return
 		}
+		if err != nil {
+			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
+				"code": http.StatusInternalServerError, "error": "database error", "success": false,
+			})
+			return
+		}
+		GetS3Manager().RemoveClient(userID)
 		invalidateCachedUserInfo(userID)
 		s.respondWithJSON(w, http.StatusOK, map[string]interface{}{
 			"code":    http.StatusOK,
@@ -6421,17 +6486,24 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 			}
 		}
 
-		// 2. Query S3 config before deleting the user
+		// 2. Query S3 config and ensure lazy S3 client is loaded BEFORE deleting the DB row
 		var s3Enabled bool
-		err = s.db.QueryRow("SELECT s3_enabled FROM users WHERE id = $1", id).Scan(&s3Enabled)
+		err = s.db.QueryRow("SELECT COALESCE(s3_enabled, false) FROM users WHERE id = $1", id).Scan(&s3Enabled)
+		s3Incomplete := err != nil
 		if err != nil {
 			log.Error().Err(err).Str("id", id).Msg("problem retrieving user s3 configuration")
-			// Continue anyway since we have the ID to delete local files
+		} else if s3Enabled && !GetS3Manager().EnsureClientFromDB(id) {
+			s3Incomplete = true
+			log.Warn().Str("id", id).Msg("Could not initialize S3 cleanup")
 		}
 
 		// Delete the user and history atomically. History writers lock the same
 		// user row before inserting, so an in-flight batch cannot recreate rows.
 		err = s.deleteUserAndHistory(id)
+		if errors.Is(err, sql.ErrNoRows) {
+			s.respondAdminError(w, http.StatusNotFound, "user not found")
+			return
+		}
 		if err != nil {
 			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
 				"code":    http.StatusInternalServerError,
@@ -6443,6 +6515,7 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 		}
 
 		// 4. Cleanup from memory
+		defer GetS3Manager().RemoveClient(id)
 		clientManager.DeleteWhatsmeowClient(id)
 		clientManager.DeleteMyClient(id)
 		clientManager.DeleteHTTPClient(id)
@@ -6460,11 +6533,12 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 		}
 
 		// 6. Remove files from S3 (if enabled)
-		if s3Enabled {
+		if s3Enabled && !s3Incomplete {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			errS3 := GetS3Manager().DeleteAllUserObjects(ctx, id)
 			if errS3 != nil {
+				s3Incomplete = true
 				log.Error().Err(errS3).Str("id", id).Msg("error removing user files from S3")
 			} else {
 				log.Info().Str("id", id).Msg("user files from S3 removed successfully")
@@ -6475,6 +6549,10 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 
 		data := map[string]interface{}{"id": id, "name": uname, "jid": jid}
 		details := "user instance removed completely"
+		if s3Incomplete {
+			details = "user instance removed"
+			data["warning"] = "S3 cleanup could not be completed. Some files may remain."
+		}
 		if preserveDevices {
 			data["devices_preserved"] = true
 			details = "user instance removed; WhatsApp credentials preserved and devices remain linked to the phone"
@@ -6674,89 +6752,90 @@ func (s *server) SetHistory() http.HandlerFunc {
 func (s *server) SetProxy() http.HandlerFunc {
 	type proxyStruct struct {
 		ProxyURL        string `json:"proxy_url"` // Format: "socks5://user:pass@host:port" or "http://host:port"
-		Enable          bool   `json:"enable"`    // Whether to enable or disable proxy
+		Enable          *bool  `json:"enable"`    // Whether to enable or disable proxy
 		WebhookUseProxy *bool  `json:"webhook_use_proxy,omitempty"`
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
 
-		// Check if client exists and is connected
-		proxyPoolMu.Lock()
-		defer proxyPoolMu.Unlock()
-		if sessionActive(txtid) {
-			s.Respond(w, r, http.StatusBadRequest, errSessionActive)
-			return
-		}
-
 		decoder := json.NewDecoder(r.Body)
 		var t proxyStruct
 		err := decoder.Decode(&t)
-		if err != nil {
+		if err != nil || t.Enable == nil {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("could not decode payload"))
 			return
 		}
 
-		// If enable is false, remove proxy configuration
-		if !t.Enable {
-			webhookUseProxy := resolveWebhookUseProxy(t.WebhookUseProxy)
-			if t.WebhookUseProxy == nil {
-				// Preserve existing per-user setting; global default on failure.
-				s.db.QueryRow("SELECT COALESCE(webhook_use_proxy, true) FROM users WHERE id = $1", txtid).Scan(&webhookUseProxy)
-			}
-			_, err = s.db.Exec(
-				"UPDATE users SET proxy_url = '', proxy_pool_id = NULL, webhook_use_proxy = $1 WHERE id = $2",
-				webhookUseProxy,
-				txtid,
-			)
-			if err != nil {
-				s.Respond(w, r, http.StatusInternalServerError, errors.New("failed to remove proxy configuration"))
+		// Older dashboards submit the masked URL from /session/status.
+		// Never store the redaction marker as a replacement password.
+		masked := false
+		if *t.Enable && t.ProxyURL != "" {
+			if err := validateProxyURL(t.ProxyURL); err != nil {
+				s.Respond(w, r, http.StatusBadRequest, err)
 				return
 			}
-
-			token := r.Context().Value("userinfo").(Values).Get("Token")
-			updateCachedUserInfo(token, map[string]string{"Proxy": ""})
-
-			response := map[string]interface{}{"Details": "Proxy disabled successfully"}
-			responseJson, err := json.Marshal(response)
-			if err != nil {
-				s.Respond(w, r, http.StatusInternalServerError, err)
-			} else {
-				s.Respond(w, r, http.StatusOK, string(responseJson))
-			}
-			return
+			parsed, _ := url.Parse(t.ProxyURL)
+			password, _ := parsed.User.Password()
+			masked = password == "xxxxx"
 		}
 
-		// Validate proxy URL (only http and socks5 proxies are allowed)
-		if err := validateProxyURL(t.ProxyURL); err != nil {
+		token := r.Context().Value("userinfo").(Values).Get("Token")
+		var savedURL string
+		var webhookUseProxy bool
+		err = func() error {
+			var err error
+			proxyPoolMu.Lock()
+			defer proxyPoolMu.Unlock()
+			if sessionActive(txtid) {
+				return errSessionActive
+			}
+
+			if *t.Enable && (t.ProxyURL == "" || masked) {
+				// Only change webhook routing. Do not rewrite credentials or
+				// detach this user from the pool, even on a concurrent rotation.
+				var current string
+				if err := s.db.Get(&current, "SELECT COALESCE(proxy_url, '') FROM users WHERE id=$1", txtid); err != nil {
+					return err
+				}
+				if current == "" || (masked && t.ProxyURL != maskProxyURL(current)) {
+					return sql.ErrNoRows
+				}
+				err = s.db.QueryRow(`UPDATE users SET webhook_use_proxy = COALESCE($1, webhook_use_proxy, true)
+                    WHERE id = $2 AND proxy_url = $3 RETURNING proxy_url, webhook_use_proxy`,
+					t.WebhookUseProxy, txtid, current).Scan(&savedURL, &webhookUseProxy)
+			} else {
+				if !*t.Enable {
+					t.ProxyURL = ""
+				}
+				err = s.db.QueryRow(`UPDATE users SET proxy_url = $1, proxy_pool_id = NULL,
+                    webhook_use_proxy = COALESCE($2, webhook_use_proxy, true)
+                    WHERE id = $3 RETURNING proxy_url, webhook_use_proxy`,
+					t.ProxyURL, t.WebhookUseProxy, txtid).Scan(&savedURL, &webhookUseProxy)
+			}
+			if err == nil {
+				updateCachedUserInfo(token, map[string]string{"Proxy": savedURL})
+			}
+			return err
+		}()
+		if errors.Is(err, errSessionActive) {
 			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
-
-		// Store proxy configuration in database
-		webhookUseProxy := resolveWebhookUseProxy(t.WebhookUseProxy)
-		if t.WebhookUseProxy == nil {
-			// Preserve existing per-user setting; global default on failure.
-			s.db.QueryRow("SELECT COALESCE(webhook_use_proxy, true) FROM users WHERE id = $1", txtid).Scan(&webhookUseProxy)
+		if errors.Is(err, sql.ErrNoRows) {
+			s.Respond(w, r, http.StatusBadRequest, errors.New("reload settings or provide a new proxy_url because the proxy is missing or changed"))
+			return
 		}
-		_, err = s.db.Exec(
-			"UPDATE users SET proxy_url = $1, proxy_pool_id = NULL, webhook_use_proxy = $2 WHERE id = $3",
-			t.ProxyURL,
-			webhookUseProxy,
-			txtid,
-		)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("failed to save proxy configuration"))
 			return
 		}
 
-		token := r.Context().Value("userinfo").(Values).Get("Token")
-		updateCachedUserInfo(token, map[string]string{"Proxy": t.ProxyURL})
-
-		response := map[string]interface{}{
-			"Details":           "Proxy configured successfully",
-			"ProxyURL":          t.ProxyURL,
-			"webhook_use_proxy": webhookUseProxy,
+		response := map[string]interface{}{"Details": "Proxy disabled successfully"}
+		if *t.Enable {
+			response["Details"] = "Proxy configured successfully"
+			response["ProxyURL"] = maskProxyURL(savedURL)
+			response["webhook_use_proxy"] = webhookUseProxy
 		}
 		responseJson, err := json.Marshal(response)
 		if err != nil {
@@ -6890,15 +6969,15 @@ func (s *server) GetS3Config() http.HandlerFunc {
 
 		err := s.db.Get(&config, `
 			SELECT 
-				s3_enabled as enabled,
-				s3_endpoint as endpoint,
-				s3_region as region,
-				s3_bucket as bucket,
-				s3_access_key as access_key,
-				s3_path_style as path_style,
-				s3_public_url as public_url,
-				media_delivery,
-				s3_retention_days as retention_days
+				COALESCE(s3_enabled, false) as enabled,
+				COALESCE(s3_endpoint, '') as endpoint,
+				COALESCE(s3_region, '') as region,
+				COALESCE(s3_bucket, '') as bucket,
+				COALESCE(s3_access_key, '') as access_key,
+				COALESCE(s3_path_style, true) as path_style,
+				COALESCE(s3_public_url, '') as public_url,
+				COALESCE(NULLIF(media_delivery, ''), 'base64') as media_delivery,
+				COALESCE(s3_retention_days, 30) as retention_days
 			FROM users WHERE id = $1`, txtid)
 
 		if err != nil {
@@ -6941,15 +7020,15 @@ func (s *server) TestS3Connection() http.HandlerFunc {
 
 		err := s.db.Get(&config, `
 			SELECT 
-				s3_enabled as enabled,
-				s3_endpoint as endpoint,
-				s3_region as region,
-				s3_bucket as bucket,
-				s3_access_key as access_key,
-				s3_secret_key as secret_key,
-				s3_path_style as path_style,
-				s3_public_url as public_url,
-				s3_retention_days as retention_days
+				COALESCE(s3_enabled, false) as enabled,
+				COALESCE(s3_endpoint, '') as endpoint,
+				COALESCE(s3_region, '') as region,
+				COALESCE(s3_bucket, '') as bucket,
+				COALESCE(s3_access_key, '') as access_key,
+				COALESCE(s3_secret_key, '') as secret_key,
+				COALESCE(s3_path_style, true) as path_style,
+				COALESCE(s3_public_url, '') as public_url,
+				COALESCE(s3_retention_days, 30) as retention_days
 			FROM users WHERE id = $1`, txtid)
 
 		if err != nil {
@@ -7078,12 +7157,9 @@ func (s *server) GetHistory() http.HandlerFunc {
 		log.Info().Str("userId", txtid).Str("historyStr", historyStr).Int("historyLimit", historyLimit).Msg("GetHistory debug info")
 
 		if historyLimit == 0 {
-			// Before returning error, try refreshing the cache in case the DB was updated
+			// Refresh from database in case history was enabled out-of-band,
+			// without evicting the live session's webhook/HMAC cache entry.
 			token := r.Context().Value("userinfo").(Values).Get("Token")
-			log.Info().Str("userId", txtid).Msg("History is 0, invalidating cache and trying fresh DB lookup")
-			deleteCachedUserInfo(token)
-
-			// Re-fetch from database
 			var newHistoryValue sql.NullInt64
 			err := s.db.QueryRow("SELECT COALESCE(history, 0) FROM users WHERE id = $1", txtid).Scan(&newHistoryValue)
 			if err != nil {
@@ -7092,8 +7168,8 @@ func (s *server) GetHistory() http.HandlerFunc {
 				newHistoryLimit := int(newHistoryValue.Int64)
 				log.Info().Str("userId", txtid).Int("newHistoryLimit", newHistoryLimit).Msg("Fresh DB lookup result")
 				if newHistoryLimit > 0 {
-					// Update the context for this request
 					historyLimit = newHistoryLimit
+					updateOwnedUserInfo(token, txtid, map[string]string{"History": strconv.Itoa(newHistoryLimit)})
 					log.Info().Str("userId", txtid).Int("historyLimit", historyLimit).Msg("Using fresh history value from DB")
 				}
 			}
@@ -7800,17 +7876,31 @@ func (s *server) publishSentMessageEvent(token, userID, txtid string, recipient 
 	if client.Store != nil && client.Store.LIDs != nil {
 		ctx := context.Background()
 
-		// Get sender LID
+		// Get sender alternate JID (LID for PN, PN for LID)
 		if !senderJID.IsEmpty() {
-			if lid, err := client.Store.LIDs.GetLIDForPN(ctx, senderJID); err == nil && !lid.IsEmpty() {
-				senderLID = lid
+			switch senderJID.Server {
+			case types.DefaultUserServer:
+				if lid, err := client.Store.LIDs.GetLIDForPN(ctx, senderJID); err == nil && !lid.IsEmpty() {
+					senderLID = lid
+				}
+			case types.HiddenUserServer:
+				if pn, err := client.Store.LIDs.GetPNForLID(ctx, senderJID); err == nil && !pn.IsEmpty() {
+					senderLID = pn
+				}
 			}
 		}
 
-		// Get recipient LID (only for non-group chats)
+		// Get recipient alternate JID (LID for PN, PN for LID) for non-group chats
 		if !isGroup && !recipient.IsEmpty() {
-			if lid, err := client.Store.LIDs.GetLIDForPN(ctx, recipient); err == nil && !lid.IsEmpty() {
-				recipientLID = lid
+			switch recipient.Server {
+			case types.DefaultUserServer:
+				if lid, err := client.Store.LIDs.GetLIDForPN(ctx, recipient); err == nil && !lid.IsEmpty() {
+					recipientLID = lid
+				}
+			case types.HiddenUserServer:
+				if pn, err := client.Store.LIDs.GetPNForLID(ctx, recipient); err == nil && !pn.IsEmpty() {
+					recipientLID = pn
+				}
 			}
 		}
 	}
@@ -7887,7 +7977,13 @@ func (s *server) publishSentMessageEvent(token, userID, txtid string, recipient 
 	}
 
 	// Publish directly to RabbitMQ (bypassing subscription check for sent messages)
-	go publishEventToRabbit(jsonData, token, userID)
+	instance := ""
+	if cached, ok := userinfocache.Get(token); ok {
+		if info, ok := cached.(Values); ok && info.Get("Id") == userID {
+			instance = info.Get("Name")
+		}
+	}
+	go publishEventToRabbit(jsonData, instance, userID)
 
 	// Deliver the same message to the user's webhook as a SendMessage event.
 	// Opt-in: only users subscribed to SendMessage (or All) receive it, so the

@@ -15,7 +15,7 @@ func TestUpdateCachedQRCodePreservesConcurrentUpdates(t *testing.T) {
 	t.Cleanup(func() { userinfocache.Delete(token) })
 
 	// Before the cache is populated, updateCachedQRCode is a safe no-op.
-	if updateCachedQRCode(token, "data:image/png;base64,initial") {
+	if updateCachedQRCode(token, "qr-cache-user", "data:image/png;base64,initial") {
 		t.Fatal("expected false when token is not yet cached")
 	}
 
@@ -29,7 +29,7 @@ func TestUpdateCachedQRCodePreservesConcurrentUpdates(t *testing.T) {
 		"Qrcode":  "",
 	}}, cache.NoExpiration)
 
-	if !updateCachedQRCode(token, "data:image/png;base64,qr1") {
+	if !updateCachedQRCode(token, "qr-cache-user", "data:image/png;base64,qr1") {
 		t.Fatal("expected true when updating cached QR code")
 	}
 
@@ -41,10 +41,10 @@ func TestUpdateCachedQRCodePreservesConcurrentUpdates(t *testing.T) {
 	userinfocache.Set(token, updated, cache.NoExpiration)
 
 	// QR refresh and subsequent clear on pairing success must preserve all concurrent fields.
-	if !updateCachedQRCode(token, "data:image/png;base64,qr2") {
+	if !updateCachedQRCode(token, "qr-cache-user", "data:image/png;base64,qr2") {
 		t.Fatal("expected true on QR refresh")
 	}
-	if !updateCachedQRCode(token, "") {
+	if !updateCachedQRCode(token, "qr-cache-user", "") {
 		t.Fatal("expected true on QR clear")
 	}
 

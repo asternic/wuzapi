@@ -80,7 +80,7 @@ func (m *S3Manager) EnsureClientFromDB(userID string) bool {
 		MediaDelivery string `db:"media_delivery"`
 		RetentionDays int    `db:"s3_retention_days"`
 	}
-	query := `SELECT s3_enabled, s3_endpoint, s3_region, s3_bucket, s3_access_key, s3_secret_key, s3_path_style, s3_public_url, COALESCE(media_delivery, 'base64') AS media_delivery, COALESCE(s3_retention_days, 30) AS s3_retention_days FROM users WHERE id = $1`
+	query := `SELECT COALESCE(s3_enabled, false) AS s3_enabled, COALESCE(s3_endpoint, '') AS s3_endpoint, COALESCE(s3_region, '') AS s3_region, COALESCE(s3_bucket, '') AS s3_bucket, COALESCE(s3_access_key, '') AS s3_access_key, COALESCE(s3_secret_key, '') AS s3_secret_key, COALESCE(s3_path_style, true) AS s3_path_style, COALESCE(s3_public_url, '') AS s3_public_url, COALESCE(NULLIF(media_delivery, ''), 'base64') AS media_delivery, COALESCE(s3_retention_days, 30) AS s3_retention_days FROM users WHERE id = $1`
 	query = db.Rebind(query)
 	if err := db.Get(&s3DbConfig, query, userID); err != nil || !s3DbConfig.Enabled {
 		return false
@@ -304,7 +304,7 @@ func (m *S3Manager) UploadReaderToS3(ctx context.Context, userID, key string, re
 	return nil
 }
 
-const loadUserS3DeliverySQL = "SELECT CASE WHEN s3_enabled THEN 'true' ELSE 'false' END AS s3_enabled, COALESCE(media_delivery, 'base64') AS media_delivery FROM users WHERE id = $1"
+const loadUserS3DeliverySQL = "SELECT CASE WHEN s3_enabled THEN 'true' ELSE 'false' END AS s3_enabled, COALESCE(NULLIF(media_delivery, ''), 'base64') AS media_delivery FROM users WHERE id = $1"
 
 // GetPublicURL generates public URL for S3 object
 func (m *S3Manager) GetPublicURL(userID, key string) string {
@@ -436,12 +436,15 @@ func (m *S3Manager) DeleteAllUserObjects(ctx context.Context, userID string) err
 			toDelete = append(toDelete, types.ObjectIdentifier{Key: obj.Key})
 			// Delete in batches of 1000 (S3 limit)
 			if len(toDelete) == 1000 {
-				_, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+				delOut, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 					Bucket: aws.String(config.Bucket),
 					Delete: &types.Delete{Objects: toDelete},
 				})
 				if err != nil {
 					return fmt.Errorf("failed to delete objects for user %s: %w", userID, err)
+				}
+				if delOut != nil && len(delOut.Errors) > 0 {
+					return fmt.Errorf("failed to delete %d objects for user %s (first: %s: %s)", len(delOut.Errors), userID, aws.ToString(delOut.Errors[0].Key), aws.ToString(delOut.Errors[0].Message))
 				}
 				toDelete = nil
 			}
@@ -456,12 +459,15 @@ func (m *S3Manager) DeleteAllUserObjects(ctx context.Context, userID string) err
 
 	// Delete any remaining objects
 	if len(toDelete) > 0 {
-		_, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		delOut, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 			Bucket: aws.String(config.Bucket),
 			Delete: &types.Delete{Objects: toDelete},
 		})
 		if err != nil {
 			return fmt.Errorf("failed to delete objects for user %s: %w", userID, err)
+		}
+		if delOut != nil && len(delOut.Errors) > 0 {
+			return fmt.Errorf("failed to delete %d objects for user %s (first: %s: %s)", len(delOut.Errors), userID, aws.ToString(delOut.Errors[0].Key), aws.ToString(delOut.Errors[0].Message))
 		}
 	}
 

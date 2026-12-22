@@ -12,6 +12,24 @@ import (
 // Guarded by proxyPoolMu, like session start reservations.
 var deletingSessions = make(map[string]bool)
 
+// Keep the slot unavailable until Disconnect has persisted its changes,
+// even if the session goroutine releases its kill channel immediately.
+var disconnectingSessions = make(map[string]int)
+
+func reserveDisconnect(userID string) func() {
+	proxyPoolMu.Lock()
+	disconnectingSessions[userID]++
+	proxyPoolMu.Unlock()
+	return func() {
+		proxyPoolMu.Lock()
+		defer proxyPoolMu.Unlock()
+		disconnectingSessions[userID]--
+		if disconnectingSessions[userID] == 0 {
+			delete(disconnectingSessions, userID)
+		}
+	}
+}
+
 func reserveSessionDeletion(userID string) error {
 	proxyPoolMu.Lock()
 	defer proxyPoolMu.Unlock()
@@ -88,7 +106,7 @@ func (s *server) prepareClientStart(userID string, usePool bool) (chan bool, str
 	if deletingSessions[userID] {
 		return nil, "", errors.New("user deletion is in progress")
 	}
-	if sessionActive(userID) {
+	if disconnectingSessions[userID] > 0 || sessionActive(userID) {
 		return nil, "", errSessionActive
 	}
 	var exists bool
@@ -108,7 +126,10 @@ func (s *server) prepareClientStart(userID string, usePool bool) (chan bool, str
 		}
 	}
 	kill := make(chan bool, 1)
-	setKillChannel(userID, kill)
+	if err := setKillChannel(userID, kill); err != nil {
+		return nil, "", err
+	}
+	startupPending.take(userID)
 	return kill, proxyURL, nil
 }
 

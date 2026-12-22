@@ -50,10 +50,8 @@ const (
 	startupConnectMaxGap     = 24 * time.Hour
 )
 
-// startupConnectCtx ends when the process starts to stop (the HTTP signal handler calls
-// stopStartupConnect). The loop checks it before it waits and again right before it starts a
-// session, which narrows the window but cannot close it: a session that prepareClientStart has
-// already reserved is not undone, and the process then exits within the shutdown timeout anyway.
+// Shutdown cancels staged starts and prevents in-flight attempts from
+// registering a new session after the shutdown snapshot.
 var startupConnectCtx, stopStartupConnect = context.WithCancel(context.Background())
 
 type startupConnectSettings struct {
@@ -291,9 +289,21 @@ func stagedConnect(
 	wait func(context.Context, time.Duration) bool,
 	attempt func(startupName) startupOutcome,
 ) {
+	pending.setAll(startupPlan(users, now(), gap))
+	runStagedConnect(ctx, users, gap, pending, now, wait, attempt)
+}
+
+func runStagedConnect(
+	ctx context.Context,
+	users []startupName,
+	gap time.Duration,
+	pending *startupPendingSet,
+	now func() time.Time,
+	wait func(context.Context, time.Duration) bool,
+	attempt func(startupName) startupOutcome,
+) {
 	var lastStart time.Time
 	started := false
-	pending.setAll(startupPlan(users, now(), gap))
 	defer pending.clear()
 	for i, user := range users {
 		if d := startupNextAt(lastStart, started, gap, now()).Sub(now()); !wait(ctx, d) {
@@ -363,7 +373,10 @@ func (s *server) stagedStartupConnect(settings startupConnectSettings) {
 		names[i] = user.Name
 	}
 	log.Info().Str("gap", settings.Gap.String()).Strs("order", names).Msg("Staged startup connect")
-	go stagedConnect(startupConnectCtx, ordered, settings.Gap, startupPending, time.Now, sleepContext, s.startupAttempt)
+	// Populate pending synchronously before launching the background goroutine so
+	// immediate /session/status or /session/disconnect calls see the queued plan.
+	startupPending.setAll(startupPlan(ordered, time.Now(), settings.Gap))
+	go runStagedConnect(startupConnectCtx, ordered, settings.Gap, startupPending, time.Now, sleepContext, s.startupAttempt)
 }
 
 // connectedStartupUsers lists the connected=1 users. A scan error ends the list, like connectOnStartup.

@@ -10,6 +10,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	_ "github.com/lib/pq"
 	"github.com/rs/zerolog/log"
+	"go.mau.fi/whatsmeow/types"
 	_ "modernc.org/sqlite"
 )
 
@@ -113,7 +114,7 @@ func initializeSQLite(config DatabaseConfig) (*sqlx.DB, error) {
 	if err := migrateSQLiteUsers(dbPath, filepath.Join(config.Path, "users.db")); err != nil {
 		return nil, fmt.Errorf("failed to migrate users.db: %w", err)
 	}
-	db, err := sqlx.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)")
+	db, err := sqlx.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 	}
@@ -241,46 +242,91 @@ func (s *server) shouldTrimMessageHistory(userID, chatJID string) bool {
 	return false
 }
 
-func (s *server) trimMessageHistory(tx *sqlx.Tx, userID, chatJID string, limit int) error {
-	var queryHistory, querySecrets string
-
-	if s.db.DriverName() == "postgres" {
-		queryHistory = `
-            DELETE FROM message_history
-            WHERE id IN (
-                SELECT id FROM message_history
-                WHERE user_id = $1 AND chat_jid = $2
-                ORDER BY timestamp DESC
-                OFFSET $3
-            )`
-
-		querySecrets = `
-            DELETE FROM whatsmeow_message_secrets
-            WHERE message_id IN (
-                SELECT message_id FROM message_history
-                WHERE user_id = $1 AND chat_jid = $2
-                ORDER BY timestamp DESC
-                OFFSET $3
-            )`
-	} else { // sqlite
-		queryHistory = `
-            DELETE FROM message_history
-            WHERE id IN (
-                SELECT id FROM message_history
-                WHERE user_id = ? AND chat_jid = ?
-                ORDER BY timestamp DESC
-                LIMIT -1 OFFSET ?
-            )`
-
-		querySecrets = `
-            DELETE FROM whatsmeow_message_secrets
-            WHERE message_id IN (
-                SELECT message_id FROM message_history
-                WHERE user_id = ? AND chat_jid = ?
-                ORDER BY timestamp DESC
-                LIMIT -1 OFFSET ?
-            )`
+// Whatsmeow stores non-device JIDs for both the chat and sender. Only a
+// recorded mapping can establish that a phone JID and a LID are equivalent.
+func sameSecretJID(tx *sqlx.Tx, history, stored string) (bool, error) {
+	if history == stored {
+		return true, nil
 	}
+	jid, err := types.ParseJID(history)
+	if err != nil || jid.IsEmpty() {
+		return false, nil
+	}
+	jid = jid.ToNonAD()
+	if jid.String() == stored {
+		return true, nil
+	}
+	other, err := types.ParseJID(stored)
+	if err != nil || other.IsEmpty() {
+		return false, nil
+	}
+	if jid.Server == types.HiddenUserServer {
+		jid, other = other, jid
+	}
+	if jid.Server != types.DefaultUserServer || other.Server != types.HiddenUserServer {
+		return false, nil
+	}
+	var mapped bool
+	err = tx.Get(&mapped, tx.Rebind("SELECT EXISTS(SELECT 1 FROM whatsmeow_lid_map WHERE pn=? AND lid=?)"), jid.User, other.User)
+	return mapped, err
+}
+
+func trimMessageSecrets(tx *sqlx.Tx, expired string, userID, chatJID string, limit int) error {
+	// A message ID can occur in multiple chats or under multiple senders.
+	// Fetch only candidate keys, never the secret contents. Close the result
+	// set before issuing further statements on this transaction's connection.
+	var candidates []struct {
+		Device        string `db:"our_jid"`
+		Chat          string `db:"chat_jid"`
+		Sender        string `db:"sender_jid"`
+		Message       string `db:"message_id"`
+		HistorySender string `db:"history_sender"`
+	}
+	query := `
+        SELECT s.our_jid, s.chat_jid, s.sender_jid, s.message_id, h.sender_jid AS history_sender
+        FROM (SELECT user_id, sender_jid, message_id ` + expired + `) h
+        JOIN users u ON u.id = h.user_id AND u.device_jid <> ''
+        JOIN whatsmeow_message_secrets s ON s.our_jid = u.device_jid AND s.message_id = h.message_id`
+	if err := tx.Select(&candidates, tx.Rebind(query), userID, chatJID, limit); err != nil {
+		return err
+	}
+	for _, key := range candidates {
+		match, err := sameSecretJID(tx, chatJID, key.Chat)
+		if err != nil {
+			return err
+		}
+		if !match {
+			continue
+		}
+		sender := key.HistorySender
+		if sender == "me" {
+			sender = key.Device
+		}
+		match, err = sameSecretJID(tx, sender, key.Sender)
+		if err != nil {
+			return err
+		}
+		if !match {
+			continue
+		}
+		if _, err = tx.Exec(tx.Rebind(`DELETE FROM whatsmeow_message_secrets
+            WHERE our_jid = ? AND chat_jid = ? AND sender_jid = ? AND message_id = ?`),
+			key.Device, key.Chat, key.Sender, key.Message); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *server) trimMessageHistory(tx *sqlx.Tx, userID, chatJID string, limit int) error {
+	// Both cleanup operations must select the same rows, including timestamp ties.
+	expired := `FROM message_history
+        WHERE user_id = ? AND chat_jid = ? ORDER BY timestamp DESC, id DESC`
+	if s.db.DriverName() != "postgres" {
+		expired += " LIMIT -1"
+	}
+	expired += " OFFSET ?"
+	queryHistory := tx.Rebind("DELETE FROM message_history WHERE id IN (SELECT id " + expired + ")")
 
 	if s.db.DriverName() != "postgres" {
 		s.messageSecretsOnce.Do(func() {
@@ -295,7 +341,7 @@ func (s *server) trimMessageHistory(tx *sqlx.Tx, userID, chatJID string, limit i
 		if _, err := tx.Exec("SAVEPOINT trim_message_secrets"); err != nil {
 			log.Warn().Err(err).Msg("Failed to create message secrets savepoint")
 		} else {
-			if _, err := tx.Exec(querySecrets, userID, chatJID, limit); err != nil {
+			if err := trimMessageSecrets(tx, expired, userID, chatJID, limit); err != nil {
 				log.Warn().Err(err).Msg("Failed to trim message secrets")
 				if _, rollbackErr := tx.Exec("ROLLBACK TO SAVEPOINT trim_message_secrets"); rollbackErr != nil {
 					return fmt.Errorf("failed to roll back message secrets trim: %w", rollbackErr)
@@ -314,19 +360,33 @@ func (s *server) trimMessageHistory(tx *sqlx.Tx, userID, chatJID string, limit i
 	return nil
 }
 
-// deleteUserAndHistory shares the user lock with saveMessageToHistory. Delete
-// the user first so concurrent writers either finish before cleanup or see no user.
 func (s *server) deleteUserAndHistory(userID string) error {
+	return s.deleteUserRecords(userID, true)
+}
+
+// Delete the user first to serialize with history writers. A missing user
+// must leave all related records intact, including any retained history.
+func (s *server) deleteUserRecords(userID string, removeHistory bool) error {
 	tx, err := s.db.Beginx()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(tx.Rebind("DELETE FROM users WHERE id=?"), userID); err != nil {
+	result, err := tx.Exec(tx.Rebind("DELETE FROM users WHERE id=?"), userID)
+	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(tx.Rebind("DELETE FROM message_history WHERE user_id=?"), userID); err != nil {
+	affected, err := result.RowsAffected()
+	if err != nil {
 		return err
+	}
+	if affected == 0 {
+		return sql.ErrNoRows
+	}
+	if removeHistory {
+		if _, err = tx.Exec(tx.Rebind("DELETE FROM message_history WHERE user_id=?"), userID); err != nil {
+			return err
+		}
 	}
 	if _, err = tx.Exec(tx.Rebind("DELETE FROM disappearing_chats WHERE user_id=?"), userID); err != nil {
 		return err

@@ -107,21 +107,9 @@ func carouselText(value string, max int) bool {
 	return strings.TrimSpace(value) != "" && utf8.RuneCountInString(value) <= max
 }
 
-func carouselDigits(value string) bool {
-	if value == "" {
-		return false
-	}
-	for _, c := range value {
-		if c < '0' || c > '9' {
-			return false
-		}
-	}
-	return true
-}
-
 func validateCarouselRecipient(jid types.JID) error {
 	if (jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer) ||
-		jid.Device != 0 || jid.RawAgent != 0 || !carouselDigits(jid.User) || jid.IsBot() {
+		jid.Device != 0 || jid.RawAgent != 0 || !asciiDigits(jid.User) || jid.IsBot() {
 		return errors.New("Phone must identify a direct PN or LID chat")
 	}
 	return nil
@@ -169,7 +157,7 @@ func validateCarousel(request carouselRequest) ([][]*waE2E.InteractiveMessage_Na
 				params["url"], params["merchant_url"] = button.URL, button.URL
 			case "cta_call":
 				phone := strings.TrimPrefix(button.PhoneNumber, "+")
-				valid = carouselDigits(phone) && len(phone) >= 6 && len(phone) <= 15 && button.ID == "" && button.URL == ""
+				valid = asciiDigits(phone) && len(phone) >= 6 && len(phone) <= 15 && button.ID == "" && button.URL == ""
 				params["phone_number"] = button.PhoneNumber
 			}
 			if !valid {

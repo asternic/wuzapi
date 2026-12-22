@@ -62,9 +62,7 @@ func TestMissingWebhookUserDoesNotLogToken(t *testing.T) {
 	preserveLogLevel(t)
 	zerolog.SetGlobalLevel(zerolog.DebugLevel)
 	const token = "missing-webhook-user-credential-sentinel"
-	if got := getUserWebhookUrl(token); got != "" {
-		t.Fatal("unexpected webhook for missing user")
-	}
+	sendEventWithWebHook(&MyClient{userID: "missing", token: token}, map[string]interface{}{"type": "Connected"}, "")
 	if strings.Contains(output.String(), token) {
 		t.Fatal("missing user warning leaked the token")
 	}

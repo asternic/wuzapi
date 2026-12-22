@@ -16,6 +16,16 @@ import (
 // immutable, so ordinary readers can keep using their request snapshots.
 var userInfoCacheLocks [128]sync.Mutex
 
+// Session operations take this lock before any cache stripe. Keep the two
+// lock sets separate because invalidation takes every cache stripe.
+var sessionTokenLocks [128]sync.RWMutex
+
+func sessionTokenLock(userID string) *sync.RWMutex {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(userID))
+	return &sessionTokenLocks[h.Sum64()%uint64(len(sessionTokenLocks))]
+}
+
 func userInfoCacheLock(token string) *sync.Mutex {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(token))
@@ -25,6 +35,11 @@ func userInfoCacheLock(token string) *sync.Mutex {
 // updateCachedUserInfo applies only the requested fields to the latest entry.
 // A missing/deleted entry is never recreated from an old request snapshot.
 func updateCachedUserInfo(token string, fields map[string]string) bool {
+	return updateOwnedUserInfo(token, "", fields)
+}
+
+// Check ownership under the write lock so a reassigned token cannot redirect a late update.
+func updateOwnedUserInfo(token, userID string, fields map[string]string) bool {
 	if token == "" {
 		return false
 	}
@@ -36,7 +51,7 @@ func updateCachedUserInfo(token string, fields map[string]string) bool {
 		return false
 	}
 	old, ok := current.(Values)
-	if !ok {
+	if !ok || (userID != "" && old.Get("Id") != userID) {
 		return false
 	}
 	values := make(map[string]string, len(old.m)+len(fields))
@@ -98,9 +113,9 @@ func (s *server) cachedUserInfo(ctx context.Context, token string) (Values, bool
 		var id, name, webhook, jid, events, proxy, qrCode, s3Enabled, mediaDelivery string
 		var history int
 		var hmacKey []byte
-		err := s.db.QueryRowContext(ctx, `SELECT id,name,webhook,jid,events,proxy_url,qrcode,
+		err := s.db.QueryRowContext(ctx, `SELECT id,name,webhook,jid,events,COALESCE(proxy_url,''),qrcode,
 		COALESCE(history,0),hmac_key,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END,
-		COALESCE(media_delivery,'base64') FROM users WHERE token=$1 LIMIT 1`, token).
+		COALESCE(NULLIF(media_delivery,''),'base64') FROM users WHERE token=$1 LIMIT 1`, token).
 			Scan(&id, &name, &webhook, &jid, &events, &proxy, &qrCode, &history, &hmacKey, &s3Enabled, &mediaDelivery)
 		if err == sql.ErrNoRows {
 			return Values{}, false, nil

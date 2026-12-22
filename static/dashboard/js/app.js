@@ -1248,17 +1248,17 @@ function init() {
 }
 
 // ===== Passkey functions =====
-let currentPasskeyPublicKey = null;
-let passkeyPollInterval = null;
-let passkeyPollTimeout = null;
+let passkeyFlow = null;
 
-/**
- * Clear any active passkey polling interval and timeout.
- * Call this when modal closes, connection succeeds, or navigating away.
- */
 function clearPasskeyPolling() {
-  if (passkeyPollInterval) { clearInterval(passkeyPollInterval); passkeyPollInterval = null; }
-  if (passkeyPollTimeout) { clearTimeout(passkeyPollTimeout); passkeyPollTimeout = null; }
+  if (passkeyFlow) clearTimeout(passkeyFlow.timer);
+  passkeyFlow = null;
+  document.getElementById('passkeyConfirmationCode').textContent = '';
+  document.getElementById('passkeyCodeBlock').textContent = '';
+  document.getElementById('passkeyResponseInput').value = '';
+  document.getElementById('confirmPasskeyBtn').style.display = 'none';
+  document.getElementById('confirmPasskeyBtn').classList.remove('loading');
+  document.getElementById('sendPasskeyBtn').classList.remove('loading');
 }
 
 function formatPasskeyCode(publicKey) {
@@ -1282,155 +1282,119 @@ function copyPasskeyCode() {
 }
 
 function showPasskeyModal(publicKey) {
-  currentPasskeyPublicKey = publicKey;
-  const code = formatPasskeyCode(publicKey);
-  document.getElementById('passkeyCodeBlock').textContent = code;
+  clearPasskeyPolling();
+  const flow = {token: getLocalStorageItem('token'), code: '', busy: false};
+  passkeyFlow = flow;
+  document.getElementById('passkeyCodeBlock').textContent = publicKey ? formatPasskeyCode(publicKey) : '';
   document.getElementById('passkeyResponseInput').value = '';
-  $('#modalPasskeyPairing')
-    .modal({
-      closable: true,
-      onHidden: function() { clearPasskeyPolling(); }
-    })
-    .modal('show');
+  document.getElementById('passkeyRequestPanel').hidden = !publicKey;
+  document.getElementById('sendPasskeyBtn').style.display = publicKey ? '' : 'none';
+  document.getElementById('passkeyWaitPanel').hidden = Boolean(publicKey);
+  $('#modalPasskeyPairing').modal({
+    closable: true,
+    onHide() { if (passkeyFlow === flow) clearPasskeyPolling(); }
+  }).modal('show');
+  if (!publicKey) startPasskeyPolling(flow);
+}
+
+function activePasskeyFlow(flow) {
+  return flow && flow === passkeyFlow && flow.token === getLocalStorageItem('token');
 }
 
 async function submitPasskeyResponse() {
-  const input = document.getElementById('passkeyResponseInput').value.trim();
-  if (!input) {
-    $.toast({ class: 'error', message: 'Paste the console result before sending.' });
+  const flow = passkeyFlow;
+  if (!activePasskeyFlow(flow) || flow.busy || document.getElementById('passkeyRequestPanel').hidden) return;
+  const input = document.getElementById('passkeyResponseInput');
+  let response;
+  try {
+    response = JSON.parse(input.value.trim());
+  } catch {
+    $.toast({class: 'error', message: 'Paste a valid JSON response before sending.'});
     return;
   }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(input);
-  } catch (e) {
-    $.toast({ class: 'error', message: 'Invalid JSON. Check the format and try again.' });
-    return;
-  }
-
-  const btn = document.getElementById('sendPasskeyBtn');
-  btn.classList.add('loading');
-
-  const token = getLocalStorageItem('token');
-  const myHeaders = new Headers();
-  myHeaders.append('token', token);
-  myHeaders.append('Content-Type', 'application/json');
-
-  try {
-    const res = await fetch(baseUrl + "/session/passkey-response", {
-      method: "POST",
-      headers: myHeaders,
-      body: JSON.stringify({ response: parsed })
-    });
-    const data = await res.json();
-    const errorDetail = data.errors?.error || data.error;
-
-    if (!res.ok || !data.success) {
-      $.toast({ class: 'error', message: 'Error sending passkey: ' + (errorDetail || 'Unknown error') });
-      btn.classList.remove('loading');
-      return;
-    }
-
-    const status = data.data?.status || data.status;
-
-    if (status === 'passkey_finished') {
-      $.toast({ class: 'success', message: 'Channel connected successfully!' });
-      $('#modalPasskeyPairing').modal('hide');
-      updateInterval = 5000;
-      btn.classList.remove('loading');
-      return;
-    }
-
-    if (status === 'passkey_response_sent') {
-      $.toast({ class: 'info', message: 'Response sent! Awaiting WhatsApp confirmation...' });
-
-      // Now call passkey-confirm to trigger the pairing code display
-      const confirmRes = await fetch(baseUrl + "/session/passkey-confirm", {
-        method: "POST",
-        headers: myHeaders,
-        body: JSON.stringify({})
-      });
-      const confirmData = await confirmRes.json();
-      const confirmError = confirmData.errors?.error || confirmData.error;
-
-      if (!confirmRes.ok || !confirmData.success) {
-        $.toast({ class: 'error', message: 'Error confirming: ' + (confirmError || 'Unknown') });
-        btn.classList.remove('loading');
-        return;
-      }
-
-      const confirmStatus = confirmData.data?.status || confirmData.status;
-
-      if (confirmStatus === 'passkey_finished') {
-        // Connected immediately (SkipHandoffUX was true)
-        $.toast({ class: 'success', message: 'Channel connected successfully!' });
-        $('#modalPasskeyPairing').modal('hide');
-        updateInterval = 5000;
-      } else if (confirmStatus === 'passkey_confirmed') {
-        // Confirmation sent — now wait for status to change via polling
-        $.toast({ class: 'success', message: 'Passkey confirmed! Waiting for connection...' });
-        document.getElementById('passkeyCodeBlock').textContent = 'Waiting for connection...';
-        document.getElementById('passkeyResponseInput').value = '';
-        document.getElementById('passkeyResponseInput').placeholder = 'Waiting for WhatsApp to confirm...';
-
-        // Start polling — the modal stays open until loggedIn becomes true
-        startPasskeyPolling(token);
-      } else {
-        $.toast({ class: 'success', message: 'Passkey confirmed. Waiting for connection...' });
-        $('#modalPasskeyPairing').modal('hide');
-      }
-    } else {
-      $.toast({ class: 'success', message: 'Passkey response sent.' });
-      $('#modalPasskeyPairing').modal('hide');
-    }
-  } catch (err) {
-    $.toast({ class: 'error', message: 'Network error: ' + err.message });
-  }
-
-  btn.classList.remove('loading');
+  await postPasskey(flow, 'passkey-response', {response});
 }
 
-function startPasskeyPolling(token) {
-  // Clear any existing polling before starting a new one
-  clearPasskeyPolling();
+async function confirmPasskeyCode() {
+  const flow = passkeyFlow;
+  if (!activePasskeyFlow(flow) || flow.busy || !flow.code) return;
+  await postPasskey(flow, 'passkey-confirm', {code: flow.code});
+}
 
-  passkeyPollInterval = setInterval(async () => {
+async function postPasskey(flow, action, payload) {
+  const button = document.getElementById(action === 'passkey-response' ? 'sendPasskeyBtn' : 'confirmPasskeyBtn');
+  flow.busy = true;
+  button.classList.add('loading');
+  try {
+    const res = await fetch(baseUrl + '/session/' + action, {
+      method: 'POST',
+      headers: {token: flow.token, 'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const result = await res.json();
+    if (!activePasskeyFlow(flow)) return;
+    if (!res.ok || !result.success) {
+      $.toast({class: 'error', message: 'Pairing step failed. Check the current request and try again.'});
+      if (action === 'passkey-confirm' && res.status === 400) startPasskeyPolling(flow);
+      return;
+    }
+    document.getElementById('passkeyResponseInput').value = '';
+    document.getElementById('passkeyRequestPanel').hidden = true;
+    document.getElementById('sendPasskeyBtn').style.display = 'none';
+    document.getElementById('passkeyWaitPanel').hidden = false;
+    await startPasskeyPolling(flow);
+  } catch {
+    if (activePasskeyFlow(flow)) $.toast({class: 'error', message: 'Could not reach the server. Please try again.'});
+  } finally {
+    flow.busy = false;
+    if (passkeyFlow === flow) button.classList.remove('loading');
+  }
+}
+
+function startPasskeyPolling(flow) {
+  flow.code = '';
+  document.getElementById('confirmPasskeyBtn').style.display = 'none';
+  document.getElementById('passkeyConfirmationCode').textContent = '';
+  const message = document.getElementById('passkeyProgress');
+  message.textContent = 'Waiting for WhatsApp…';
+  const deadline = Date.now() + 60000;
+  async function poll() {
+    if (!activePasskeyFlow(flow)) return;
     try {
-      const myHeaders = new Headers();
-      myHeaders.append('token', token);
-      const res = await fetch(baseUrl + "/session/status", {
-        method: "GET",
-        headers: myHeaders,
+      const res = await fetch(baseUrl + '/session/passkey-status', {
+        headers: {token: flow.token}, cache: 'no-store'
       });
-      const data = await res.json();
-
-      if (data.success && data.data) {
-        if (data.data.loggedIn) {
-          // Connected!
-          clearPasskeyPolling();
-          $.toast({ class: 'success', message: 'Channel connected successfully!' });
-          $('#modalPasskeyPairing').modal('hide');
-          updateInterval = 5000;
-        } else if (!data.data.passkeyPending) {
-          // Passkey was consumed but not yet logged in — keep polling briefly
-        } else {
-          // Still waiting
-        }
+      const {data} = await res.json();
+      if (!activePasskeyFlow(flow)) return;
+      if (res.ok && data?.loggedIn) {
+        clearPasskeyPolling();
+        $('#modalPasskeyPairing').modal('hide');
+        $.toast({class: 'success', message: 'Channel connected successfully!'});
+        updateInterval = 5000;
+        return;
       }
-    } catch (e) {
-      // Silently continue polling on network errors
+      if (res.ok && data?.confirmationCode) {
+        flow.code = data.confirmationCode;
+        message.textContent = 'Compare this code with the one on your phone. Confirm only if they match.';
+        document.getElementById('passkeyConfirmationCode').textContent = flow.code;
+        document.getElementById('confirmPasskeyBtn').style.display = '';
+        return;
+      }
+      if (res.ok && data?.passkeyPending) {
+        message.textContent = 'WhatsApp sent a new request. Close this dialog and reopen passkey setup.';
+        return;
+      }
+    } catch {
+      // A transient connection error can occur while the session reconnects.
     }
-  }, 2000);
-
-  // Safety: stop polling after 60 seconds
-  passkeyPollTimeout = setTimeout(() => {
-    clearPasskeyPolling();
-    const modalVisible = $('#modalPasskeyPairing').modal('is active');
-    if (modalVisible) {
-      $.toast({ class: 'warning', message: 'Passkey polling timed out. Check connection status.' });
+    if (!activePasskeyFlow(flow)) return;
+    if (Date.now() >= deadline) {
+      message.textContent = 'Pairing timed out. Close this dialog and check the session status.';
+      return;
     }
-  }, 60000);
+    flow.timer = setTimeout(poll, 2000);
+  }
+  return poll();
 }
 
 function populateInstances(instances) {
@@ -1546,7 +1510,7 @@ function populateInstances(instances) {
                   <!-- Right Column - QR Code / Passkey (only shown if not logged in) -->
                   ${!instance.loggedIn ? `
                   <div class="column" style="display: flex; flex-direction: column; justify-content: center; align-items: center;">
-                      ${instance.passkeyPending && instance.publicKey ? `
+                      ${instance.passkeyConfirmationPending || (instance.passkeyPending && instance.publicKey) ? `
                       <!-- Passkey Mode -->
                       <div class="ui segment" style="width: 100%; max-width: 300px; text-align: center;">
                         <i class="key icon" style="font-size: 3em; color: #f2711c;"></i>
@@ -1606,7 +1570,7 @@ function populateInstances(instances) {
     btn.addEventListener('click', function() {
       const idx = parseInt(this.getAttribute('data-passkey-index'), 10);
       const pk = instances[idx] && instances[idx].publicKey;
-      if (pk) showPasskeyModal(pk);
+      if (pk || instances[idx]?.passkeyConfirmationPending) showPasskeyModal(pk);
     });
   });
 }
@@ -1967,134 +1931,79 @@ async function saveHistoryConfig() {
 }
 
 // Proxy Configuration Functions
-async function loadProxyConfig() {
-  const token = getLocalStorageItem('token');
-  const myHeaders = new Headers();
-  myHeaders.append('token', token);
-  
-  try {
-    // Get user status to check proxy_config
-    const res = await fetch(baseUrl + "/session/status", {
-      method: "GET",
-      headers: myHeaders
-    });
-    
-    if (res.ok) {
-      const data = await res.json();
-      if (data.code === 200 && data.data && data.data.proxy_config) {
-        const proxyConfig = data.data.proxy_config;
-        const proxyUrl = proxyConfig.proxy_url || '';
-        const enabled = proxyConfig.enabled || false;
-        const webhookUseProxy = proxyConfig.webhook_use_proxy !== false;
-        
-        // Set checkbox state
-        $('#proxyEnabled').prop('checked', enabled);
-        $('#proxyEnabledToggle').checkbox(enabled ? 'set checked' : 'set unchecked');
-        
-        // Set proxy URL
-        $('#proxyUrl').val(proxyUrl);
+let proxyConfigLoaded = false;
+let hasExistingProxy = false;
 
-        $('#proxyWebhookUseProxy').prop('checked', webhookUseProxy);
-        $('#proxyWebhookUseProxyToggle').checkbox(webhookUseProxy ? 'set checked' : 'set unchecked');
-        
-        // Show/hide URL field based on enabled state
-        if (enabled) {
-          $('#proxyUrlField').addClass('show');
-          $('#proxyWebhookUseProxyField').addClass('show');
-        } else {
-          $('#proxyUrlField').removeClass('show');
-          $('#proxyWebhookUseProxyField').removeClass('show');
-        }
-      } else {
-        // No proxy config, set defaults
-        $('#proxyEnabled').prop('checked', false);
-        $('#proxyEnabledToggle').checkbox('set unchecked');
-        $('#proxyUrl').val('');
-        $('#proxyUrlField').removeClass('show');
-        $('#proxyWebhookUseProxy').prop('checked', true);
-        $('#proxyWebhookUseProxyToggle').checkbox('set checked');
-        $('#proxyWebhookUseProxyField').removeClass('show');
-      }
+async function loadProxyConfig() {
+  proxyConfigLoaded = false;
+  hasExistingProxy = false;
+  $('#saveProxyConfig').addClass('disabled');
+  $('#proxyUrl').val('').attr('placeholder', 'http://proxy.example.com:8080');
+  try {
+    const res = await fetch(baseUrl + '/session/status', {
+      headers: { token: getLocalStorageItem('token') }
+    });
+    const data = await res.json();
+    const config = data.data?.proxy_config;
+    if (!res.ok || !config) {
+      showError('Could not load proxy settings. Reopen the dialog to retry.');
+      return;
     }
+
+    hasExistingProxy = Boolean(config.enabled);
+    const useProxy = config.webhook_use_proxy !== false;
+    $('#proxyEnabled').prop('checked', hasExistingProxy);
+    $('#proxyEnabledToggle').checkbox(hasExistingProxy ? 'set checked' : 'set unchecked');
+    $('#proxyWebhookUseProxy').prop('checked', useProxy);
+    $('#proxyWebhookUseProxyToggle').checkbox(useProxy ? 'set checked' : 'set unchecked');
+    $('#proxyUrlField, #proxyWebhookUseProxyField').toggleClass('show', hasExistingProxy);
+    // The masked URL is a hint only. Never post it as a replacement.
+    if (hasExistingProxy) {
+      $('#proxyUrl').attr('placeholder', config.proxy_url);
+    }
+    proxyConfigLoaded = true;
+    $('#saveProxyConfig').removeClass('disabled');
   } catch (error) {
-    console.error('Error loading proxy config:', error);
+    showError('Could not load proxy settings. Reopen the dialog to retry.');
   }
 }
 
 async function saveProxyConfig() {
-  const token = getLocalStorageItem('token');
-  const myHeaders = new Headers();
-  myHeaders.append('token', token);
-  myHeaders.append('Content-Type', 'application/json');
-  
+  if (!proxyConfigLoaded) return;
   const enabled = $('#proxyEnabled').is(':checked');
   const proxyUrl = $('#proxyUrl').val().trim();
-  const webhookUseProxy = $('#proxyWebhookUseProxy').is(':checked');
-  
-  // If proxy is disabled, send disable request
-  if (!enabled) {
-    const config = {
-      enable: false,
-      proxy_url: '',
-      webhook_use_proxy: webhookUseProxy
-    };
-    
-    try {
-      const res = await fetch(baseUrl + "/session/proxy", {
-        method: "POST",
-        headers: myHeaders,
-        body: JSON.stringify(config)
-      });
-      
-      const data = await res.json();
-      if (data.success) {
-        showSuccess('Proxy disabled successfully');
-        $('#modalProxyConfig').modal('hide');
-      } else {
-        showError('Failed to disable proxy: ' + (data.error || 'Unknown error'));
-      }
-    } catch (error) {
-      showError('Error disabling proxy');
-      console.error('Error:', error);
-    }
-    return;
-  }
-  
-  // If enabled, validate proxy URL
-  if (!proxyUrl) {
-    showError('Proxy URL is required when proxy is enabled');
-    return;
-  }
-  
-  // Validate proxy URL has correct protocol
-  if (!proxyUrl.startsWith('http://') && !proxyUrl.startsWith('https://') && !proxyUrl.startsWith('socks5://')) {
-    showError('Proxy URL must start with http://, https://, or socks5://');
-    return;
-  }
-  
   const config = {
-    enable: true,
-    proxy_url: proxyUrl,
-    webhook_use_proxy: webhookUseProxy
+    enable: enabled,
+    webhook_use_proxy: $('#proxyWebhookUseProxy').is(':checked')
   };
-  
+  if (enabled && !proxyUrl && !hasExistingProxy) {
+    showError('Enter a proxy URL to enable the proxy.');
+    return;
+  }
+  if (enabled && proxyUrl) {
+    if (!proxyUrl.startsWith('http://') && !proxyUrl.startsWith('socks5://')) {
+      showError('Proxy URL must start with http:// or socks5://');
+      return;
+    }
+    config.proxy_url = proxyUrl;
+  }
+
   try {
-    const res = await fetch(baseUrl + "/session/proxy", {
-      method: "POST",
-      headers: myHeaders,
+    const res = await fetch(baseUrl + '/session/proxy', {
+      method: 'POST',
+      headers: { token: getLocalStorageItem('token'), 'Content-Type': 'application/json' },
       body: JSON.stringify(config)
     });
-    
     const data = await res.json();
     if (data.success) {
-      showSuccess('Proxy configuration saved successfully');
+      $('#proxyUrl').val('');
+      showSuccess(enabled ? 'Proxy configuration saved successfully' : 'Proxy disabled successfully');
       $('#modalProxyConfig').modal('hide');
     } else {
       showError('Failed to save proxy configuration: ' + (data.error || 'Unknown error'));
     }
   } catch (error) {
     showError('Error saving proxy configuration');
-    console.error('Error:', error);
   }
 }
 

@@ -124,10 +124,10 @@ You can create a user with optional proxy and S3 storage configuration. All fiel
   - `bucket` (string): S3 bucket name.
   - `accessKey` (string): S3 access key.
   - `secretKey` (string): S3 secret key.
-  - `pathStyle` (boolean): Use path style addressing.
+  - `pathStyle` (boolean): Use path style addressing. Defaults to `true`.
   - `publicURL` (string): Public URL for accessing files.
-  - `mediaDelivery` (string): Media delivery type (`base64`, `s3`, or `both`).
-  - `retentionDays` (integer): Number of days to retain files.
+  - `mediaDelivery` (string): Media delivery type (`base64`, `s3`, or `both`). An omitted or empty value defaults to `base64`.
+  - `retentionDays` (integer): Defaults to 30 days. Set to `0` for no expiration.
 
 If you omit `proxyConfig` or `s3Config`, the user will be created without proxy or S3 integration, maintaining full backward compatibility.
 
@@ -149,9 +149,14 @@ All deletion endpoints require the admin token in the `Authorization` header.
 
 | Endpoint | Behavior |
 | --- | --- |
-| `DELETE /admin/users/{id}` | Deletes only the user database row. Does not coordinate session shutdown or clean up history, files or device credentials. |
+| `DELETE /admin/users/{id}` | Removes the user, disappearing-chat settings and cached credentials. Preserves message history, files and device credentials. Does not stop the session. |
 | `DELETE /admin/users/{id}/full` | Stops the session, attempts remote logout, safely deletes its identified device credentials, and removes the user, history, memory state and local/S3 files. |
 | `DELETE /admin/users/{id}/preserve-devices` | Stops the session and removes the user, history, memory state and local/S3 files, preserving all WhatsApp device credentials without remote logout. |
+
+A missing user returns `404` and leaves retained history and settings intact.
+For `/full` and `/preserve-devices`, an S3 cleanup failure after deletion returns
+`200` with `success: true` and a message in `data.warning` (`result.warning` in stdio).
+Some S3 objects may require manual cleanup.
 
 ### Full deletion and ambiguous devices
 
@@ -194,6 +199,22 @@ Stdio equivalent (one JSON-RPC request per line):
 The simple and full deletion methods remain `admin.users.delete` and `admin.users.delete.full`.
 
 ---
+
+## Set Proxy
+
+*POST /session/proxy*
+
+Disconnect the session before changing proxy settings. To configure a new proxy, send `enable: true` and a full HTTP or SOCKS5 `proxy_url`. To disable it and release the pool slot, send `{"enable":false}`.
+
+To change only webhook routing, keep the URL out of the request.
+
+```json
+{"enable":true,"webhook_use_proxy":false}
+```
+
+This keeps the configured URL, credentials and pool assignment. An omitted or empty URL requires an existing proxy. Omitting `webhook_use_proxy` preserves its current setting.
+
+`GET /session/status` and `POST /session/proxy` mask passwords as `xxxxx`. This marker is reserved. A masked URL matching the current proxy keeps the existing settings. A stale masked URL returns HTTP 400.
 
 ## Proxy Pool
 
@@ -669,7 +690,7 @@ Response:
 
 ```
 
-Staged startup connect: while a session waits for its turn ([`WUZAPI_STARTUP_CONNECT_GAP`](README.md#staged-startup-connect)), the response also carries `startupPending: true` and `startupConnectAt`, an RFC3339 estimate of when the session connects. Both fields are absent for every other session. The `/admin/users` rows carry them too.
+Staged startup connect: while a session waits for its turn ([`WUZAPI_STARTUP_CONNECT_GAP`](README.md#staged-startup-connect)), the response also carries `startupPending: true` and `startupConnectAt`, an RFC3339 estimate of when the session connects. Both fields are absent for every other session. The `/admin/users` rows carry them too. The pending list is ready before the background loop starts. A successful manual reservation removes that turn permanently, even if the session disconnects before its scheduled time.
 
 ---
 
@@ -721,6 +742,17 @@ linked devices.
 
 ---
 
+## Passkey pairing
+
+Use the session token for all three endpoints. Treat the challenge, response and confirmation code as private pairing data.
+
+1. Read `GET /session/passkey-status`. When `passkeyPending` is true, use `publicKey` for the WebAuthn request.
+2. Send the authenticator result in the `response` field of `POST /session/passkey-response`. A successful response starts the next phase. Wait for WhatsApp before confirming.
+3. Poll `GET /session/passkey-status` or wait for the `PasskeyConfirmation` webhook. If `loggedIn` becomes true without a code, pairing completed automatically.
+4. When status includes `confirmationCode`, show it to the user. Only after the user verifies the match on their phone, call `POST /session/passkey-confirm` with that value in the JSON field `code`. Existing clients can still omit the body. A stale code or an out-of-phase call returns HTTP 400. Wait for `loggedIn` to become true.
+
+During manual confirmation, `passkeyPending` is false and `GET /session/status` reports `passkeyConfirmationPending`. Do not repeat the WebAuthn response.
+
 ## Gets QR code  
 
 Retrieves QR code, session must be connected to Whatsapp servers and logged in must be false in order for the QR code to be generated. The generated code
@@ -752,7 +784,9 @@ The following _user_ endpoints are used to gather information about Whatsapp use
 
 ## Gets user details
 
-Gets information for users on Whatsapp
+The `Phone` array accepts numbers with an optional leading `+` and explicit user
+JIDs such as `12345@s.whatsapp.net` and `12345@lid`. An invalid entry rejects
+the entire request with `400` before any lookup.
 
 Endpoint: _/user/info_
 
@@ -1288,7 +1322,7 @@ an `Id` does not provide idempotency and does not replace an existing history ro
 
 Sends an Audio message, base64 encoded in embedded format or as an HTTP URL.
 
-When FFmpeg is installed (it is in the Docker image), audio WhatsApp would not play is converted automatically: voice notes (`ptt`, the default) become Ogg/Opus, so browser recordings (WebM from Chrome/Firefox, MP4/AAC from Safari) work as voice notes; regular audio files that are not Ogg/Opus, MP3, AAC/M4A or AMR are converted too. When `Seconds` or `Waveform` are omitted they are filled from the audio, so voice notes show their duration and waveform. Inputs that are already compatible are sent unchanged. Set `"convert": false` to send the bytes as given. Inputs that cannot be probed keep the previous behavior; inputs without an audio stream return 422.
+When FFmpeg is installed (it is in the Docker image), audio WhatsApp would not play is converted automatically: voice notes (`ptt`, the default) become Ogg/Opus, so browser recordings (WebM from Chrome/Firefox, MP4/AAC from Safari) work as voice notes; regular audio files that are not Ogg/Opus, MP3, AAC/M4A or AMR are converted too. When `Seconds` or `Waveform` are omitted they are filled from the audio, so voice notes show their duration and waveform. Inputs that are already compatible are sent unchanged. Set `"convert": false` to send the bytes as given. With automatic conversion enabled, formats explicitly rejected by the FFprobe allowlist and inputs without an audio stream return HTTP 422. Other probe failures keep the previous behavior.
 
 Endpoint: _/chat/send/audio_
 
@@ -1335,7 +1369,7 @@ curl -X POST -H 'Token: 1234ABCD' -H 'Content-Type: application/json' --data '{"
 
 Sends a Video message, base64 encoded in embedded format or as an HTTP URL. You can optionally specify a text Caption and a JpegThumbnail.
 
-When FFmpeg is installed, videos that are not MP4 with H.264 video (and AAC audio, if any) — for example WebM recorded by browsers, MOV or HEVC from phones — are converted to MP4 H.264/AAC (max 1280 px wide). Duration, width and height are filled in, and a thumbnail is generated when JpegThumbnail is omitted. Set `"convert": false` to send the bytes as given.
+When FFmpeg is installed, videos that are not MP4 with H.264 video (and AAC audio, if any) — for example WebM recorded by browsers, MOV or HEVC from phones — are converted to MP4 H.264/AAC (max 1280 px wide). Duration, width and height are filled in, and a thumbnail is generated when JpegThumbnail is omitted. Set `"convert": false` to send the bytes as given. With automatic conversion enabled, formats explicitly rejected by the FFprobe allowlist return HTTP 422.
 
 Endpoint: _/chat/send/video_
 
@@ -2644,31 +2678,51 @@ All endpoints use the user `token` header and require a connected session.
 
 | Method | Path | Body / query | Notes |
 |---|---|---|---|
-| POST | `/newsletter/create` | `{"Name","Description","Picture"}` | Picture as base64 or data URL. Accepts the channel terms of service once if the first attempt fails. |
-| GET | `/newsletter/info` | `?jid=` or `?code=` (invite code or full channel link) | Metadata, including subscriber count and the viewer role. |
+| POST | `/newsletter/create` | `{"Name","Description","Picture"}` | Optional base64 or data URL picture, up to 5 MiB decoded (5,242,880 bytes). A failed creation may accept the terms and retry once while the client is connected and the request is active. |
+| GET | `/newsletter/info` | `?jid=` or `?code=` (invite code or full channel link) | The invite key must be nonempty. Returns metadata including subscriber count and viewer role. |
 | GET | `/newsletter/messages` | `?jid=&count=20&before=` | Posts with `ServerID`, `Views`, `Reactions`, `ReactionsTotal`, plus `Totals`. WhatsApp only returns view counts to channel admins. |
 | GET | `/newsletter/updates` | `?jid=&after=&count=` | View/reaction counters for posts after the given `ServerID`. `after` is required: WhatsApp does not answer without it (nor with `since`). |
 | POST | `/newsletter/subscribe` | `{"JID"}` | Subscribes to live updates so `NewsletterLiveUpdate` webhooks fire (previously nothing subscribed). Returns `DurationSeconds`; renew before it expires. |
 | POST | `/newsletter/react` | `{"JID","ServerID","Reaction","MessageID"}` | Empty `Reaction` removes it. |
-| POST | `/newsletter/markviewed` | `{"JID","ServerIDs":[]}` | |
+| POST | `/newsletter/markviewed` | `{"JID":"123@newsletter","ServerIDs":[1,2]}` | Supply 1 to 100 positive integer IDs. |
 | GET | `/community/list` | `?type=community\|announcement\|group\|all` | Filters joined groups (default `community`). |
 | POST | `/community/link` / `/community/unlink` | `{"CommunityJID","GroupJID"}` | Requires community admin. The link can take a few seconds to show in `/community/subgroups`. |
 | GET | `/community/subgroups` | `?communityJID=` | Linked groups, including the announcement group (`IsDefaultSubGroup`). |
 | GET | `/community/participants` | `?communityJID=` | Participants across linked groups. To add members to a community, add them to its announcement group with `/group/updateparticipants`. |
 | GET | `/group/members/export` | `?groupJID=&format=csv` | JSON by default; CSV with jid, phone_number, lid, display_name, is_admin, is_super_admin. |
-| GET | `/group/stats` | `?groupJID=&days=30` | Messages per member, per day and per type, active and silent members, computed from this instance's message history (history must be enabled). |
+| GET | `/group/stats` | `?groupJID=123@g.us&days=30&tz=UTC` | Messages per member, per day and per type, active and silent members, computed from this instance's message history (history must be enabled). |
 
 To post to a channel the account owns or administers, use the regular send endpoints with the channel JID as `Phone` (e.g. `120363000000000000@newsletter`), such as `/chat/send/text`, `/chat/send/image` and `/chat/send/video`. Media for a channel is uploaded unencrypted and sent with its media handle, as WhatsApp requires (`/chat/send/document`, `/chat/send/audio` and `/chat/send/sticker` do the same); media for other recipients is unchanged.
 
-Stdio methods: `newsletter.create`, `newsletter.info`, `newsletter.messages`, `newsletter.updates`, `newsletter.subscribe`, `newsletter.react`, `newsletter.markviewed`, `community.list`, `community.link`, `community.unlink`, `community.subgroups`, `community.participants`, `group.members.export`, `group.stats` (query parameters go in `params`).
+The 512 KiB stdio line limit applies to the full JSON request, including any base64 picture.
+
+Group, community and newsletter IDs in these endpoints accept bare IDs or the matching
+`@g.us` or `@newsletter` suffix. Device and agent segments, extra `@` signs and
+internal whitespace return HTTP 400.
+
+Available stdio methods include `newsletter.create`, `newsletter.info`, `newsletter.messages`, `newsletter.updates`, `newsletter.subscribe`, `newsletter.react`, `newsletter.markviewed`, `community.list`, `community.link`, `community.unlink`, `community.subgroups`, `community.participants`, `group.members.export`, `group.stats` (query parameters go in `params`).
 
 Group metrics use the WhatsApp send time (`sent_at`), falling back to the storage
 time for legacy rows without it. Phone-number and LID aliases for each member,
 including messages sent by the account through the API, count as one sender.
+Messages without a sender contribute to `Messages`, `ByDay` and `ByType` only.
+They do not mark a member as active.
+
+`days` accepts 1 to 365 and defaults to 30. The optional `tz` sets the time zone for
+`ByDay` without changing the lookback window. It defaults to `America/Sao_Paulo`
+with UTC as a fallback if zone data is unavailable. An unknown zone returns HTTP 400.
+The response includes `Truncated: true` only when more than 200,000 history rows
+match. In that case the calculation uses the newest 200,000 rows.
+
+The same parameters work in stdio with `group.stats`.
+
+```json
+{"jsonrpc":"2.0","id":"stats","method":"group.stats","params":{"token":"USER_TOKEN","groupJID":"123@g.us","days":7,"tz":"UTC"}}
+```
 
 ## Brazilian ninth digit
 
 Many Brazilian mobile accounts still live under the 12-digit number (55 + area code + 8 digits) while systems store the 13-digit form with the extra 9, or the reverse. Sending to the wrong form fails ("no LID found") or goes nowhere.
 
-For bare Brazilian mobile numbers (`55` + area code + 8 or 9 digits starting with 6-9) that are not already mapped to a LID, send endpoints ask WhatsApp which form exists and send to it. WhatsApp currently answers with the account's LID, which is then used as the recipient. Answers are cached for 24 hours (30 minutes when neither form exists). If WhatsApp cannot answer, the number is used as given. Explicit JIDs (`...@s.whatsapp.net`, `...@lid`) are never changed.
+For bare Brazilian mobile numbers (`55` + area code + 8 or 9 digits starting with 6-9) that are not already mapped to a LID, send endpoints ask WhatsApp which form exists and send to it. If WhatsApp returns a single account, both forms resolve to it. If it returns multiple accounts, only a unique match for the requested form is used. Otherwise the original number is preserved and that ambiguous form is left uncached. Answers are cached for 24 hours (30 minutes when neither form exists). If WhatsApp cannot answer, the number is used as given. Explicit JIDs (`...@s.whatsapp.net`, `...@lid`) are never changed.
 
