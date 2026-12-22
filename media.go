@@ -82,7 +82,11 @@ func (mycli *MyClient) processMedia(
 
 // Returns whether the event now owns media; S3-only consumers finish inline.
 func (mycli *MyClient) attachDownloadedMedia(ctx context.Context, media *mediaFile, mimeType, chatJID, messageID string, isIncoming bool, s3cfg mediaS3Config, postmap map[string]interface{}) bool {
-	if s3cfg.Enabled == "true" && (s3cfg.MediaDelivery == "s3" || s3cfg.MediaDelivery == "both") {
+	mediaDelivery := s3cfg.MediaDelivery
+	if mediaDelivery == "" {
+		mediaDelivery = "base64"
+	}
+	if s3cfg.Enabled == "true" && (mediaDelivery == "s3" || mediaDelivery == "both") {
 		reader, openErr := media.Open()
 		if openErr == nil {
 			data, uploadErr := GetS3Manager().ProcessMediaReaderForS3(ctx, mycli.userID, chatJID, messageID, reader, media.Size, mimeType, media.Name, isIncoming)
@@ -96,7 +100,7 @@ func (mycli *MyClient) attachDownloadedMedia(ctx context.Context, media *mediaFi
 			log.Error().Err(openErr).Msg("Failed to open media for S3")
 		}
 	}
-	if s3cfg.MediaDelivery == "base64" || s3cfg.MediaDelivery == "both" {
+	if mediaDelivery == "base64" || mediaDelivery == "both" {
 		sniffed, err := media.sniff()
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to sniff media")
