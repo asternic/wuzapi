@@ -141,3 +141,46 @@ func TestTrimMessageHistoryScopesMessageSecretsToUserDevice(t *testing.T) {
 		}
 	})
 }
+
+func TestTrimMessageHistoryMatchesChatAndSender(t *testing.T) {
+	historyDrivers(t, func(t *testing.T, db *sqlx.DB) {
+		s := deviceTestServer(t, db)
+		const (
+			device = "15550000001:2@s.whatsapp.net"
+			own    = "15550000001@s.whatsapp.net"
+			peer   = "15550000002@s.whatsapp.net"
+			group  = "12345@g.us"
+			other  = "67890@g.us"
+		)
+		savedTestDevice(t, device)
+		insertDeviceTestUser(t, s, "u", own, device)
+		db.MustExec("UPDATE users SET history=1 WHERE id='u'")
+		db.MustExec("INSERT INTO whatsmeow_lid_map (lid,pn) VALUES ('101','15550000001'),('102','15550000002')")
+		for _, tc := range []struct{ name, chat, sender, secretChat, secretSender string }{
+			{"group", group, peer, group, peer},
+			{"device sender", group, "15550000002:4@s.whatsapp.net", group, peer},
+			{"incoming alias", "102@lid", "102@lid", peer, peer},
+			{"outgoing alias", peer, "me", "102@lid", "101@lid"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, pair := range [][2]string{{tc.secretChat, tc.secretSender}, {other, tc.secretSender}, {tc.secretChat, "999@lid"}} {
+					db.MustExec(db.Rebind("INSERT INTO whatsmeow_message_secrets (our_jid,chat_jid,sender_jid,message_id,key) VALUES (?,?,?,?,?)"), device, pair[0], pair[1], tc.name, []byte("fixture"))
+				}
+				for _, id := range []string{tc.name, tc.name + "-new"} {
+					if err := s.saveMessageToHistory("u", tc.chat, tc.sender, id, "poll", "poll", "", "", "{}", time.Now()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var remaining, matched int
+				err := db.QueryRow(db.Rebind(`SELECT COUNT(*), COUNT(CASE WHEN chat_jid=? AND sender_jid=? THEN 1 END)
+                    FROM whatsmeow_message_secrets WHERE our_jid=? AND message_id=?`), tc.secretChat, tc.secretSender, device, tc.name).Scan(&remaining, &matched)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if remaining != 2 || matched != 0 {
+					t.Fatalf("remaining secrets=%d, matching secrets=%d, want 2 unrelated and 0 matching", remaining, matched)
+				}
+			})
+		}
+	})
+}
