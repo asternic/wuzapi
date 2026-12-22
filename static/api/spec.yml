@@ -1369,7 +1369,7 @@ paths:
       tags:
         - Session
       summary: Gets pair by phone code
-      description: Gets the code to enter into whatsapp client when pairing by phone number instead of QR code
+      description: Gets the code to enter into whatsapp client when pairing by phone number instead of QR code. A LID returns 400.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1899,7 +1899,7 @@ paths:
       tags:
         - User
       summary: Checks if user has WhatsApp
-      description: Checks if users have an account with WhatsApp
+      description: Checks phone numbers for WhatsApp accounts. A LID returns 400. Use /user/info for LIDs.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1993,7 +1993,7 @@ paths:
       tags:
         - User
       summary: Block a WhatsApp user
-      description: Blocks a WhatsApp user and returns the updated blocklist.
+      description: Blocks a WhatsApp user by phone or full user JID and returns the updated blocklist. A LID requires no phone mapping and remains a LID in the response JID.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -2014,7 +2014,7 @@ paths:
       tags:
         - User
       summary: Unblock a WhatsApp user
-      description: Unblocks a WhatsApp user and returns the updated blocklist.
+      description: Unblocks a WhatsApp user by phone or full user JID and returns the updated blocklist. A LID requires no phone mapping and remains a LID in the response JID.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -2047,44 +2047,40 @@ paths:
                 example: { "code": 200, "data": { "Blocklist": [ "5491155553935@s.whatsapp.net" ], "DHash": "1234567890" }, "success": true }
   /user/lid/{phone}:
     get:
-      tags:
-        - User
-      summary: Get JID and LID for a WhatsApp number
-      description: |
-        Returns the **JID** (WhatsApp ID) and **LID** (Linked Device ID) associated with a given phone number.
-        <br>Use this endpoint to identify contacts within WhatsApp.
+      tags: [User]
+      summary: Look up a cached LID or normalize an explicit LID
+      description: An explicit LID returns itself in both fields without verifying the account. In stdio use user.lid with params.jid.
       parameters:
         - name: phone
           in: path
           required: true
-          description: Phone number in international format (without the + sign)
-          schema:
-            type: string
-            example: "5511999999999"
+          description: International phone number, phone JID or full LID
+          schema: {type: string, example: "5511999999999"}
       security:
-        - UserTokenAuth: []
+        - ApiKeyAuth: []
       responses:
         200:
-          description: JID and LID successfully retrieved
+          description: Account identifiers
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  jid:
-                    type: string
-                    example: "5511999999999@s.whatsapp.net"
-                    description: WhatsApp JID
-                  lid:
-                    type: string
-                    example: "1234567890@lid"
-                    description: Linked Device ID
+                  code: {type: integer, example: 200}
+                  success: {type: boolean, example: true}
+                  data:
+                    type: object
+                    properties:
+                      jid: {type: string, example: "5511999999999@s.whatsapp.net"}
+                      lid: {type: string, example: "1234567890@lid"}
         400:
-          description: Invalid phone number format
+          description: Invalid user identifier
         401:
           description: Invalid or missing token
         404:
-          description: User not found
+          description: No cached mapping for this phone number
+        500:
+          description: Session or storage failure
   /user/privacy:
     get:
       tags:

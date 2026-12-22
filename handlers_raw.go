@@ -64,7 +64,7 @@ func (s *server) SendRawMessage() http.HandlerFunc {
 		}
 		info := r.Context().Value("userinfo").(Values)
 		s.recordRawMessage(info, recipient, msgid, msg, resp)
-		s.publishSentMessageEvent(info.Get("Token"), txtid, txtid, recipient, msgid, msg, resp.Timestamp, rawMessageType(s, msg))
+		s.publishSentMessageEvent(info.Get("Token"), txtid, txtid, recipient, req.Phone, msgid, msg, resp.Timestamp, rawMessageType(s, msg))
 		data, _ := json.Marshal(map[string]interface{}{"Details": "Sent", "Id": msgid, "Timestamp": resp.Timestamp})
 		s.Respond(w, r, http.StatusOK, string(data))
 	}

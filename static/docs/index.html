@@ -832,6 +832,7 @@
             </div>
             <div class="alert alert-info">
                 <strong>Message destinations (Phone):</strong> Send phone digits with country code (an optional leading + is accepted), a full phone JID such as <code>5491155554444@s.whatsapp.net</code>, or a full LID JID such as <code>987654321012345@lid</code>. Use a full <code>@g.us</code> JID for groups where supported; endpoint-specific restrictions still apply. Preserve the full chat JID from incoming events when replying; a LID does not require a known phone number. Bare numeric IDs use cached PN/LID mappings and otherwise fall back to a phone JID; use a full JID if ambiguous. Keep identifiers as strings. Bare values cannot contain internal spaces or punctuation other than a single leading +. Usernames and Cloud API BSUIDs are not supported destinations. These rules also apply to <code>params.Phone</code> in mapped stdio send methods. A successful send response does not confirm delivery; track delivery/read events.
+                <p>Keep the full chat JID for receipts, archive and message recovery. Local history uses the exact <code>chat_jid</code> from the index. An explicit <code>456@lid</code> mention prevents a duplicate phone mention for <code>@456</code>. Treat <code>Info.RecipientAlt</code> as optional. API sends to an explicit LID do not populate it from the shared phone cache.</p>
             </div>
 
             <div class="endpoint">
@@ -1497,8 +1498,16 @@
             </div>
 
             <div class="endpoint">
+                <h3><span class="method get">GET</span> <span class="path">/user/lid/{jid}</span></h3>
+                <p>Look up a phone number or phone JID in the cache. An explicit LID returns itself as both <code>data.jid</code> and <code>data.lid</code> without verifying the account. Use <code>user.lid</code> with <code>params.jid</code> in stdio. Invalid input returns 400, missing mappings 404 and storage errors 500.</p>
+            </div>
+            <div class="endpoint">
+                <h3><span class="method post">POST</span> <span class="path">/user/block</span> and <span class="path">/user/unblock</span></h3>
+                <p>Use <code>Phone</code> or <code>JID</code> with a phone number, phone JID or LID. For example, <code>{"JID":"456@lid"}</code> works without a known phone and returns <code>456@lid</code> as the target JID.</p>
+            </div>
+            <div class="endpoint">
                 <h3><span class="method post">POST</span> <span class="path">/user/check</span></h3>
-                <p>Checks if phone numbers have WhatsApp.</p>
+                <p>Checks if phone numbers have WhatsApp. Both this operation and phone pairing require a number and reject LIDs with 400. Use <code>/user/info</code> for LIDs.</p>
                 
                 <h4>Body Parameters:</h4>
                 <table class="api-table">
