@@ -690,7 +690,7 @@ Response:
 
 ```
 
-Staged startup connect: while a session waits for its turn ([`WUZAPI_STARTUP_CONNECT_GAP`](README.md#staged-startup-connect)), the response also carries `startupPending: true` and `startupConnectAt`, an RFC3339 estimate of when the session connects. Both fields are absent for every other session. The `/admin/users` rows carry them too.
+Staged startup connect: while a session waits for its turn ([`WUZAPI_STARTUP_CONNECT_GAP`](README.md#staged-startup-connect)), the response also carries `startupPending: true` and `startupConnectAt`, an RFC3339 estimate of when the session connects. Both fields are absent for every other session. The `/admin/users` rows carry them too. The pending list is ready before the background loop starts. A successful manual reservation removes that turn permanently, even if the session disconnects before its scheduled time.
 
 ---
 
@@ -2678,27 +2678,47 @@ All endpoints use the user `token` header and require a connected session.
 
 | Method | Path | Body / query | Notes |
 |---|---|---|---|
-| POST | `/newsletter/create` | `{"Name","Description","Picture"}` | Picture as base64 or data URL. Accepts the channel terms of service once if the first attempt fails. |
-| GET | `/newsletter/info` | `?jid=` or `?code=` (invite code or full channel link) | Metadata, including subscriber count and the viewer role. |
+| POST | `/newsletter/create` | `{"Name","Description","Picture"}` | Optional base64 or data URL picture, up to 5 MiB decoded (5,242,880 bytes). A failed creation may accept the terms and retry once while the client is connected and the request is active. |
+| GET | `/newsletter/info` | `?jid=` or `?code=` (invite code or full channel link) | The invite key must be nonempty. Returns metadata including subscriber count and viewer role. |
 | GET | `/newsletter/messages` | `?jid=&count=20&before=` | Posts with `ServerID`, `Views`, `Reactions`, `ReactionsTotal`, plus `Totals`. WhatsApp only returns view counts to channel admins. |
 | GET | `/newsletter/updates` | `?jid=&after=&count=` | View/reaction counters for posts after the given `ServerID`. `after` is required: WhatsApp does not answer without it (nor with `since`). |
 | POST | `/newsletter/subscribe` | `{"JID"}` | Subscribes to live updates so `NewsletterLiveUpdate` webhooks fire (previously nothing subscribed). Returns `DurationSeconds`; renew before it expires. |
 | POST | `/newsletter/react` | `{"JID","ServerID","Reaction","MessageID"}` | Empty `Reaction` removes it. |
-| POST | `/newsletter/markviewed` | `{"JID","ServerIDs":[]}` | |
+| POST | `/newsletter/markviewed` | `{"JID":"123@newsletter","ServerIDs":[1,2]}` | Supply 1 to 100 positive integer IDs. |
 | GET | `/community/list` | `?type=community\|announcement\|group\|all` | Filters joined groups (default `community`). |
 | POST | `/community/link` / `/community/unlink` | `{"CommunityJID","GroupJID"}` | Requires community admin. The link can take a few seconds to show in `/community/subgroups`. |
 | GET | `/community/subgroups` | `?communityJID=` | Linked groups, including the announcement group (`IsDefaultSubGroup`). |
 | GET | `/community/participants` | `?communityJID=` | Participants across linked groups. To add members to a community, add them to its announcement group with `/group/updateparticipants`. |
 | GET | `/group/members/export` | `?groupJID=&format=csv` | JSON by default; CSV with jid, phone_number, lid, display_name, is_admin, is_super_admin. |
-| GET | `/group/stats` | `?groupJID=&days=30` | Messages per member, per day and per type, active and silent members, computed from this instance's message history (history must be enabled). |
+| GET | `/group/stats` | `?groupJID=123@g.us&days=30&tz=UTC` | Messages per member, per day and per type, active and silent members, computed from this instance's message history (history must be enabled). |
 
 To post to a channel the account owns or administers, use the regular send endpoints with the channel JID as `Phone` (e.g. `120363000000000000@newsletter`), such as `/chat/send/text`, `/chat/send/image` and `/chat/send/video`. Media for a channel is uploaded unencrypted and sent with its media handle, as WhatsApp requires (`/chat/send/document`, `/chat/send/audio` and `/chat/send/sticker` do the same); media for other recipients is unchanged.
 
-Stdio methods: `newsletter.create`, `newsletter.info`, `newsletter.messages`, `newsletter.updates`, `newsletter.subscribe`, `newsletter.react`, `newsletter.markviewed`, `community.list`, `community.link`, `community.unlink`, `community.subgroups`, `community.participants`, `group.members.export`, `group.stats` (query parameters go in `params`).
+The 512 KiB stdio line limit applies to the full JSON request, including any base64 picture.
+
+Group, community and newsletter IDs in these endpoints accept bare IDs or the matching
+`@g.us` or `@newsletter` suffix. Device and agent segments, extra `@` signs and
+internal whitespace return HTTP 400.
+
+Available stdio methods include `newsletter.create`, `newsletter.info`, `newsletter.messages`, `newsletter.updates`, `newsletter.subscribe`, `newsletter.react`, `newsletter.markviewed`, `community.list`, `community.link`, `community.unlink`, `community.subgroups`, `community.participants`, `group.members.export`, `group.stats` (query parameters go in `params`).
 
 Group metrics use the WhatsApp send time (`sent_at`), falling back to the storage
 time for legacy rows without it. Phone-number and LID aliases for each member,
 including messages sent by the account through the API, count as one sender.
+Messages without a sender contribute to `Messages`, `ByDay` and `ByType` only.
+They do not mark a member as active.
+
+`days` accepts 1 to 365 and defaults to 30. The optional `tz` sets the time zone for
+`ByDay` without changing the lookback window. It defaults to `America/Sao_Paulo`
+with UTC as a fallback if zone data is unavailable. An unknown zone returns HTTP 400.
+The response includes `Truncated: true` only when more than 200,000 history rows
+match. In that case the calculation uses the newest 200,000 rows.
+
+The same parameters work in stdio with `group.stats`.
+
+```json
+{"jsonrpc":"2.0","id":"stats","method":"group.stats","params":{"token":"USER_TOKEN","groupJID":"123@g.us","days":7,"tz":"UTC"}}
+```
 
 ## Brazilian ninth digit
 

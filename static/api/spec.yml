@@ -545,6 +545,61 @@ paths:
           description: User has no proxy assigned from the pool
         409:
           description: Session is active or its proxy assignment changed concurrently
+  /newsletter/create:
+    post:
+      tags: [Newsletter]
+      summary: Create a WhatsApp channel
+      description: Stdio method newsletter.create. The stdio line limit is 512 KiB.
+      security: [{ApiKeyAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [Name]
+              properties:
+                Name: {type: string, minLength: 1}
+                Description: {type: string}
+                Picture: {type: string, description: "Base64 or data URL with up to 5 MiB (5,242,880 bytes) of decoded image data."}
+      responses:
+        '200': {description: Channel metadata}
+        '400': {description: Missing name or invalid or oversized picture}
+  /newsletter/info:
+    get:
+      tags: [Newsletter]
+      summary: Get channel metadata
+      description: Supply jid or code. Stdio method newsletter.info.
+      security: [{ApiKeyAuth: []}]
+      parameters:
+        - {in: query, name: jid, schema: {type: string}, description: Bare channel ID or newsletter JID}
+        - {in: query, name: code, schema: {type: string}, description: Invite key or link with a nonempty key}
+      responses:
+        '200': {description: Channel metadata}
+        '400': {description: Missing identifier or invalid JID or invite key}
+  /newsletter/markviewed:
+    post:
+      tags: [Newsletter]
+      summary: Mark channel posts as viewed
+      description: Stdio method newsletter.markviewed.
+      security: [{ApiKeyAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [JID, ServerIDs]
+              properties:
+                JID: {type: string, description: "Bare ID or @newsletter JID without device or agent segments"}
+                ServerIDs:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items: {type: integer, minimum: 1}
+      responses:
+        '200': {description: Channel JID and number of posts marked as viewed}
+        '400': {description: Invalid channel JID or list of server IDs}
   /newsletter/list:
     get:
       tags:
@@ -2564,6 +2619,42 @@ paths:
             application/json:
               schema:
                 example: { "code": 500, "error": "error rejecting call: connection failed", "success": false }
+  /group/stats:
+    get:
+      tags: [Group]
+      summary: Compute group activity from retained history
+      description: |
+        Stdio method group.stats accepts the same parameters. Unattributed messages count
+        toward totals by day and type without affecting sender or silent member counts.
+      security: [{ApiKeyAuth: []}]
+      parameters:
+        - in: query
+          name: groupJID
+          required: true
+          description: Bare group ID or @g.us JID without device or agent segments
+          schema: {type: string}
+        - in: query
+          name: days
+          schema: {type: integer, minimum: 1, maximum: 365, default: 30}
+        - in: query
+          name: tz
+          description: Time zone for ByDay. Defaults to America/Sao_Paulo with UTC fallback.
+          schema: {type: string, default: America/Sao_Paulo, example: UTC}
+      responses:
+        '200':
+          description: Activity by day, sender and type
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      Truncated:
+                        type: boolean
+                        description: "True when only the newest 200,000 matching history rows were used. Omitted otherwise."
+        '400': {description: "Invalid group JID, days or time zone"}
   /group/create:
     post:
       tags:

@@ -1587,6 +1587,14 @@
             <p>Endpoints to manage groups and their properties.</p>
 
             <div class="endpoint">
+                <h3><span class="method get">GET</span> <span class="path">/group/stats</span></h3>
+                <p>Use <code>groupJID</code> with a bare group ID or a <code>@g.us</code> JID without device or agent segments. Set <code>days</code> from 1 to 365 (default 30). The same parameters work in stdio with <code>group.stats</code>.</p>
+                <pre><code>GET /group/stats?groupJID=123@g.us&amp;days=7&amp;tz=UTC</code></pre>
+                <p>The optional <code>tz</code> sets the time zone for <code>ByDay</code>. It defaults to <code>America/Sao_Paulo</code> with UTC as a fallback. Invalid zones return HTTP 400.</p>
+                <p>When more than 200,000 retained history rows match, <code>Truncated</code> is true and only the newest 200,000 rows are used. Otherwise the field is omitted. Messages without a sender count toward totals by day and type without affecting <code>ActiveSenders</code>, <code>BySender</code> or <code>SilentMembers</code>.</p>
+            </div>
+
+            <div class="endpoint">
                 <h3><span class="method get">GET</span> <span class="path">/group/list</span></h3>
                 <p>Lists all groups to which the account is linked.</p>
                 
@@ -1641,7 +1649,20 @@
                 </div>
                 <h2 class="mb-0">Newsletter</h2>
             </div>
-            <p>Endpoints to access WhatsApp newsletters.</p>
+            <p>Endpoints to access WhatsApp newsletters. Use a bare channel ID or a <code>@newsletter</code> JID without device or agent segments.</p>
+
+            <div class="endpoint">
+                <h3><span class="method post">POST</span> <span class="path">/newsletter/create</span></h3>
+                <p><code>newsletter.create</code> requires <code>Name</code>. Optional fields include <code>Description</code> and <code>Picture</code>. Supply base64 or a data URL with up to 5 MiB (5,242,880 bytes) of decoded image data. The stdio request line limit remains 512 KiB.</p>
+            </div>
+            <div class="endpoint">
+                <h3><span class="method get">GET</span> <span class="path">/newsletter/info</span></h3>
+                <p><code>newsletter.info</code> accepts <code>jid</code> or <code>code</code>. An invite link must contain a nonempty channel key.</p>
+            </div>
+            <div class="endpoint">
+                <h3><span class="method post">POST</span> <span class="path">/newsletter/markviewed</span></h3>
+                <p><code>newsletter.markviewed</code> requires <code>JID</code> and an array of 1 to 100 positive integers in <code>ServerIDs</code>. Invalid requests return HTTP 400.</p>
+            </div>
 
             <div class="endpoint">
                 <h3><span class="method get">GET</span> <span class="path">/newsletter/list</span></h3>

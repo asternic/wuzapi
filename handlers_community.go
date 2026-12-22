@@ -17,12 +17,18 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 )
 
-const newsletterTOSNotice, newsletterTOSStage = "20601218", "5"
+const (
+	newsletterTOSNotice, newsletterTOSStage = "20601218", "5"
+	maxNewsletterPictureBytes               = 5 * 1024 * 1024
+	maxNewsletterMarkViewedIDs              = 100
+	groupStatsMaxRows                       = 200000
+)
 
 func (s *server) respondValue(w http.ResponseWriter, r *http.Request, v interface{}) {
 	b, err := json.Marshal(v)
@@ -54,11 +60,22 @@ func parseServerJID(value, server, field string) (types.JID, error) {
 	if value == "" {
 		return types.EmptyJID, fmt.Errorf("missing %s", field)
 	}
-	if !strings.Contains(value, "@") {
+	if strings.IndexFunc(value, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0 || strings.Count(value, "@") > 1 {
+		return types.EmptyJID, fmt.Errorf("invalid %s: expected a %s JID", field, server)
+	}
+	// Reject device and agent syntax before ParseJID narrows numeric fields.
+	// Both zero and overflowing values could otherwise pass as a plain JID.
+	local, _, explicit := strings.Cut(value, "@")
+	if strings.ContainsAny(local, ".:") {
+		return types.EmptyJID, fmt.Errorf("invalid %s: expected a %s JID", field, server)
+	}
+	if !explicit {
 		value += "@" + server
 	}
 	jid, err := types.ParseJID(value)
-	if err != nil || jid.User == "" || jid.Server != server {
+	if err != nil || jid.User == "" || jid.Server != server || jid.Device != 0 || jid.RawAgent != 0 {
 		return types.EmptyJID, fmt.Errorf("invalid %s: expected a %s JID", field, server)
 	}
 	return jid, nil
@@ -211,9 +228,17 @@ func decodePicture(value string) ([]byte, error) {
 	if i := strings.Index(value, ";base64,"); strings.HasPrefix(value, "data:") && i > 0 {
 		value = value[i+len(";base64,"):]
 	}
+	// DecodedLen includes up to two padding bytes. Bound the encoded input
+	// first, then check the actual decoded length for the final quantum.
+	if len(value) > base64.StdEncoding.EncodedLen(maxNewsletterPictureBytes) {
+		return nil, fmt.Errorf("Picture exceeds maximum size of %d bytes", maxNewsletterPictureBytes)
+	}
 	data, err := base64.StdEncoding.DecodeString(value)
 	if err != nil {
 		return nil, errors.New("Picture must be base64 or a data URL")
+	}
+	if len(data) > maxNewsletterPictureBytes {
+		return nil, fmt.Errorf("Picture exceeds maximum size of %d bytes", maxNewsletterPictureBytes)
 	}
 	return data, nil
 }
@@ -241,7 +266,8 @@ func (s *server) CreateNewsletter() http.HandlerFunc {
 		}
 		params := whatsmeow.CreateNewsletterParams{Name: strings.TrimSpace(t.Name), Description: t.Description, Picture: picture}
 		meta, err := client.CreateNewsletter(r.Context(), params)
-		if err != nil {
+		if err != nil && r.Context().Err() == nil && client.IsConnected() &&
+			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			// First channel on an account: accept the channel terms once and retry.
 			if tosErr := client.AcceptTOSNotice(r.Context(), newsletterTOSNotice, newsletterTOSStage); tosErr == nil {
 				meta, err = client.CreateNewsletter(r.Context(), params)
@@ -285,7 +311,12 @@ func (s *server) GetNewsletterInfo() http.HandlerFunc {
 			}
 			meta, err = client.GetNewsletterInfo(r.Context(), jid)
 		case q.Get("code") != "":
-			meta, err = client.GetNewsletterInfoWithInvite(r.Context(), newsletterInviteKey(q.Get("code")))
+			key := newsletterInviteKey(q.Get("code"))
+			if key == "" {
+				s.Respond(w, r, http.StatusBadRequest, errors.New("invalid newsletter invite code"))
+				return
+			}
+			meta, err = client.GetNewsletterInfoWithInvite(r.Context(), key)
 		default:
 			s.Respond(w, r, http.StatusBadRequest, errors.New("provide jid or code (invite code or link)"))
 			return
@@ -506,8 +537,16 @@ func (s *server) NewsletterMarkViewed() http.HandlerFunc {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("missing ServerIDs"))
 			return
 		}
+		if len(t.ServerIDs) > maxNewsletterMarkViewedIDs {
+			s.Respond(w, r, http.StatusBadRequest, fmt.Errorf("too many ServerIDs (max %d)", maxNewsletterMarkViewedIDs))
+			return
+		}
 		ids := make([]types.MessageServerID, len(t.ServerIDs))
 		for i, id := range t.ServerIDs {
+			if id <= 0 {
+				s.Respond(w, r, http.StatusBadRequest, errors.New("ServerIDs must contain positive integers"))
+				return
+			}
 			ids[i] = types.MessageServerID(id)
 		}
 		if err := client.NewsletterMarkViewed(r.Context(), jid, ids); err != nil {
@@ -605,6 +644,7 @@ type groupStats struct {
 	BySender      []senderStat   `json:"BySender"`
 	ByDay         []dayStat      `json:"ByDay"`
 	ByType        map[string]int `json:"ByType"`
+	Truncated     bool           `json:"Truncated,omitempty"`
 	Note          string         `json:"Note"`
 }
 
@@ -684,21 +724,25 @@ func computeGroupStats(rows []historyRow, members []groupMember, loc *time.Locat
 		}
 		st.Messages++
 		st.ByType[row.MessageType]++
-		sender := resolveSender(row.SenderJID)
+		sentAt := row.Timestamp
+		if row.SentAt != nil {
+			sentAt = *row.SentAt
+		}
+		days[sentAt.In(loc).Format("2006-01-02")]++
+		// Keep unattributed messages in totals, but never invent a sender.
+		sender := resolveSender(strings.TrimSpace(row.SenderJID))
+		if sender == "" {
+			continue
+		}
 		ss := senders[sender]
 		if ss == nil {
 			ss = &senderStat{Sender: sender}
 			senders[sender] = ss
 		}
 		ss.Messages++
-		sentAt := row.Timestamp
-		if row.SentAt != nil {
-			sentAt = *row.SentAt
-		}
 		if t := sentAt.Unix(); t > ss.LastAt {
 			ss.LastAt = t
 		}
-		days[sentAt.In(loc).Format("2006-01-02")]++
 	}
 	for _, ss := range senders {
 		st.BySender = append(st.BySender, *ss)
@@ -716,7 +760,17 @@ func computeGroupStats(rows []historyRow, members []groupMember, loc *time.Locat
 	st.ActiveSenders = len(senders)
 	st.MemberCount = len(members)
 	for _, m := range members {
-		if senders[resolveSender(m.JID)] == nil && senders[resolveSender(m.PhoneNumber)] == nil && senders[resolveSender(m.LID)] == nil {
+		active := false
+		for _, id := range []string{m.JID, m.PhoneNumber, m.LID} {
+			if id == "" {
+				continue
+			}
+			if senders[resolveSender(id)] != nil {
+				active = true
+				break
+			}
+		}
+		if !active {
 			st.SilentMembers++
 		}
 	}
@@ -746,6 +800,19 @@ func (s *server) groupStatsHandler(getInfo func(context.Context, *whatsmeow.Clie
 			s.Respond(w, r, http.StatusBadRequest, errors.New("days must be between 1 and 365"))
 			return
 		}
+		var loc *time.Location
+		if tz := strings.TrimSpace(r.URL.Query().Get("tz")); tz != "" {
+			loc, err = time.LoadLocation(tz)
+			if err != nil {
+				s.Respond(w, r, http.StatusBadRequest, fmt.Errorf("invalid tz: %q", tz))
+				return
+			}
+		} else {
+			loc, _ = time.LoadLocation("America/Sao_Paulo")
+			if loc == nil {
+				loc = time.UTC
+			}
+		}
 		since := time.Now().AddDate(0, 0, -days)
 		var members []groupMember
 		name := ""
@@ -757,25 +824,27 @@ func (s *server) groupStatsHandler(getInfo func(context.Context, *whatsmeow.Clie
 		var rows []historyRow
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
 		// sent_at is stored in UTC. Keep timestamp as a fallback for legacy
-		// rows, whose insertion time uses the server's local zone.
+		// rows, whose insertion time uses the server's local zone. Order DESC
+		// so the cap keeps the most recent messages rather than dropping them.
 		query := s.db.Rebind(`SELECT sender_jid, timestamp, sent_at, message_type FROM message_history
 			WHERE user_id = ? AND chat_jid = ?
 			AND (sent_at >= ? OR (sent_at IS NULL AND timestamp >= ?))
-			ORDER BY COALESCE(sent_at, timestamp) LIMIT 200000`)
-		if err := s.db.SelectContext(ctx, &rows, query, userID, group.String(), since.UTC(), since); err != nil {
+			ORDER BY COALESCE(sent_at, timestamp) DESC LIMIT ?`)
+		if err := s.db.SelectContext(ctx, &rows, query, userID, group.String(), since.UTC(), since, groupStatsMaxRows+1); err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, fmt.Errorf("could not read history: %v", err))
 			return
 		}
-		loc, _ := time.LoadLocation("America/Sao_Paulo")
-		if loc == nil {
-			loc = time.UTC
+		truncated := false
+		if len(rows) > groupStatsMaxRows {
+			rows = rows[:groupStatsMaxRows]
+			truncated = true
 		}
 		var ownJIDs []types.JID
 		if client.Store != nil {
 			ownJIDs = []types.JID{client.Store.GetJID(), client.Store.GetLID()}
 		}
 		st := computeGroupStats(rows, members, loc, ownJIDs...)
-		st.GroupJID, st.Name, st.Since = group.String(), name, since.Unix()
+		st.GroupJID, st.Name, st.Since, st.Truncated = group.String(), name, since.Unix(), truncated
 		st.Note = "Computed from retained message history (requires history enabled), using WhatsApp send time when known and storage time for legacy rows. Missing or expired history is not counted."
 		s.respondValue(w, r, st)
 	}

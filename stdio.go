@@ -610,7 +610,7 @@ func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
 	case "group.stats":
 		httpMethod = "GET"
 		httpPath = "/group/stats"
-		httpPath += stdioQuery(req.Params, "groupJID", "days")
+		httpPath += stdioQuery(req.Params, "groupJID", "days", "tz")
 
 	// Webhook management
 	case "webhook.get":
