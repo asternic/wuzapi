@@ -488,6 +488,15 @@ func (ss *stdioServer) routeRequest(req *jsonRpcRequest) {
 		}
 		httpPath = "/user/lid/" + url.PathEscape(jid)
 
+	case "user.pn":
+		httpMethod = "GET"
+		lid, ok := req.Params["lid"].(string)
+		if !ok || lid == "" {
+			ss.sendError(req.ID, 400, "missing or invalid lid parameter")
+			return
+		}
+		httpPath = "/user/pn/" + lid
+
 	// Status
 	case "status.set.text":
 		httpMethod = "POST"
