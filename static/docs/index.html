@@ -1491,6 +1491,10 @@
             </div>
             <p>With <code>WUZAPI_SKIP_CONTACTS=true</code> or <code>-skipcontacts</code>, <code>GET /user/contacts</code> returns an empty contact map. Existing rows are retained. Status broadcasts to all contacts or a contact-exclusion list cannot resolve recipients from that discarded address book and may reach only the linked account; keep contact storage enabled for those audiences. Live message names and external event delivery are not redacted by this option.</p>
             <p>Endpoints to get information about users and manage presence.</p>
+            <div class="endpoint">
+                <h3><span class="method post">POST</span> <span class="path">/user/info</span></h3>
+                <p>Supply a <code>Phone</code> array of numbers with an optional leading <code>+</code> or explicit user JIDs such as <code>12345@s.whatsapp.net</code> and <code>12345@lid</code>. An invalid entry rejects the whole request with HTTP 400 before lookup.</p>
+            </div>
 
             <div class="endpoint">
                 <h3><span class="method post">POST</span> <span class="path">/user/check</span></h3>
@@ -1752,8 +1756,8 @@
             </div>
             <div class="endpoint">
                 <h3><span class="method delete">DELETE</span> <span class="path">/admin/users/{id}/preserve-devices</span></h3>
-                <p>Administrative recovery for ambiguous device ownership. Requires the admin token in the <code>Authorization</code> header and no request body. Explicitly removes the instance, history, memory state and local/S3 files while preserving every WhatsApp device credential. No remote logout is performed; devices remain linked to the phone. File cleanup is best effort.</p>
-                <p><code>DELETE /admin/users/{id}</code> only removes the user row. <code>DELETE /admin/users/{id}/full</code> also attempts logout and safely removes identified device credentials. If full deletion returns <code>409</code> with <code>error_code: ambiguous_device_ownership</code>, the dashboard offers a second confirmation to delete while preserving devices. Other errors do not enable recovery.</p>
+                <p>Administrative recovery for ambiguous device ownership. Requires the admin token in the <code>Authorization</code> header and no request body. Explicitly removes the instance, history, memory state and local/S3 files while preserving every WhatsApp device credential. No remote logout is performed; devices remain linked to the phone. File cleanup is best effort. If S3 cleanup fails on <code>/full</code> or <code>/preserve-devices</code>, the response keeps HTTP 200 and includes <code>data.warning</code>. Some files may require manual cleanup.</p>
+                <p><code>DELETE /admin/users/{id}</code> removes the user, disappearing-chat settings and cached credentials. It preserves message history, files and device credentials. A missing user returns <code>404</code> without deleting related records. <code>DELETE /admin/users/{id}/full</code> also attempts logout and safely removes identified device credentials. If full deletion returns <code>409</code> with <code>error_code: ambiguous_device_ownership</code>, the dashboard offers a second confirmation to delete while preserving devices. Other errors do not enable recovery.</p>
                 <h4>Example request:</h4>
                 <pre><code class="language-bash">curl -X DELETE -H 'Authorization: ADMIN_TOKEN' \
   http://localhost:8080/admin/users/INSTANCE_ID/preserve-devices</code></pre>

@@ -360,19 +360,33 @@ func (s *server) trimMessageHistory(tx *sqlx.Tx, userID, chatJID string, limit i
 	return nil
 }
 
-// deleteUserAndHistory shares the user lock with saveMessageToHistory. Delete
-// the user first so concurrent writers either finish before cleanup or see no user.
 func (s *server) deleteUserAndHistory(userID string) error {
+	return s.deleteUserRecords(userID, true)
+}
+
+// Delete the user first to serialize with history writers. A missing user
+// must leave all related records intact, including any retained history.
+func (s *server) deleteUserRecords(userID string, removeHistory bool) error {
 	tx, err := s.db.Beginx()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(tx.Rebind("DELETE FROM users WHERE id=?"), userID); err != nil {
+	result, err := tx.Exec(tx.Rebind("DELETE FROM users WHERE id=?"), userID)
+	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(tx.Rebind("DELETE FROM message_history WHERE user_id=?"), userID); err != nil {
+	affected, err := result.RowsAffected()
+	if err != nil {
 		return err
+	}
+	if affected == 0 {
+		return sql.ErrNoRows
+	}
+	if removeHistory {
+		if _, err = tx.Exec(tx.Rebind("DELETE FROM message_history WHERE user_id=?"), userID); err != nil {
+			return err
+		}
 	}
 	if _, err = tx.Exec(tx.Rebind("DELETE FROM disappearing_chats WHERE user_id=?"), userID); err != nil {
 		return err

@@ -22,7 +22,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestDeleteUserCleansHistoryAndS3Client(t *testing.T) {
+func TestDeleteUserPreservesHistoryAndClearsCaches(t *testing.T) {
 	s := makeTestServer(t)
 	const userID, token = "del-user-cleanup", "del-user-cleanup-tok"
 	seedClientHistory(t, s, userID, token, 100)
@@ -30,6 +30,11 @@ func TestDeleteUserCleansHistoryAndS3Client(t *testing.T) {
 
 	if err := s.saveMessageToHistory(userID, "123@s.whatsapp.net", "123@s.whatsapp.net", "m1", "text", "hello", "", "", "{}", time.Now()); err != nil {
 		t.Fatalf("saveMessageToHistory: %v", err)
+	}
+	key := historyChatKey{userID: userID, chatJID: "123@s.whatsapp.net"}
+	s.historySaves = map[historyChatKey]uint64{key: 1}
+	if _, ok, err := s.cachedUserInfo(context.Background(), token); err != nil || !ok {
+		t.Fatal("could not populate user cache")
 	}
 	if err := GetS3Manager().InitializeS3Client(userID, &S3Config{
 		Enabled: true, Endpoint: "http://127.0.0.1:9000", Region: "us-east-1", Bucket: "bkt", AccessKey: "ak", SecretKey: "sk", PathStyle: true,
@@ -48,8 +53,14 @@ func TestDeleteUserCleansHistoryAndS3Client(t *testing.T) {
 	if err := s.db.Get(&histCount, "SELECT COUNT(*) FROM message_history WHERE user_id = $1", userID); err != nil {
 		t.Fatalf("count history: %v", err)
 	}
-	if histCount != 0 {
-		t.Fatalf("DeleteUser left %d orphaned message_history rows", histCount)
+	if histCount != 1 {
+		t.Fatalf("simple deletion left %d messages, want 1", histCount)
+	}
+	if _, ok := s.historySaves[key]; ok {
+		t.Fatal("history counter retained")
+	}
+	if _, ok := userinfocache.Get(token); ok {
+		t.Fatal("deleted user still cached")
 	}
 	if _, _, ok := GetS3Manager().GetClient(userID); ok {
 		t.Fatal("DeleteUser left S3 client and credentials in memory")
@@ -57,61 +68,106 @@ func TestDeleteUserCleansHistoryAndS3Client(t *testing.T) {
 }
 
 func TestDeleteUserCompleteInitializesLazyS3AndRemovesClientFromMemory(t *testing.T) {
-	s := makeTestServer(t)
-	const userID, token = "del-full-s3-lazy", "del-full-s3-lazy-tok"
-	seedClientHistory(t, s, userID, token, 100)
+	for _, tc := range []struct {
+		name           string
+		partial, stdio bool
+	}{{"success", false, false}, {"partial", true, false}, {"preserve-stdio", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := makeTestServer(t)
+			const userID, token = "del-full-s3-lazy", "del-full-s3-lazy-tok"
+			seedClientHistory(t, s, userID, token, 100)
 
-	var deleteCalls atomic.Int32
-	fakeS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/xml")
-		if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
-			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+			if err := s.saveMessageToHistory(userID, "123@s.whatsapp.net", "123@s.whatsapp.net", "m1", "text", "hello", "", "", "{}", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			var deleteCalls atomic.Int32
+			fakeS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Name>test-bucket</Name>
   <IsTruncated>false</IsTruncated>
   <Contents><Key>users/` + userID + `/file.jpg</Key><Size>12</Size></Contents>
 </ListBucketResult>`))
-			return
-		}
-		if r.Method == http.MethodPost && r.URL.Query().Has("delete") {
-			deleteCalls.Add(1)
-			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+					return
+				}
+				if r.Method == http.MethodPost && r.URL.Query().Has("delete") {
+					deleteCalls.Add(1)
+					if tc.partial {
+						_, _ = w.Write([]byte(`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Error><Key>private-file.jpg</Key><Code>AccessDenied</Code><Message>internal-provider-message</Message></Error></DeleteResult>`))
+						return
+					}
+					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
 <DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Deleted><Key>users/` + userID + `/file.jpg</Key></Deleted>
 </DeleteResult>`))
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer fakeS3.Close()
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer fakeS3.Close()
 
-	if _, err := s.db.Exec(
-		`UPDATE users SET s3_enabled=true, s3_endpoint=$1, s3_region='us-east-1', s3_bucket='test-bucket', s3_access_key='ak', s3_secret_key='sk', s3_path_style=true WHERE id=$2`,
-		fakeS3.URL, userID,
-	); err != nil {
-		t.Fatalf("configure S3 in DB: %v", err)
-	}
+			if _, err := s.db.Exec(
+				`UPDATE users SET s3_enabled=true, s3_endpoint=$1, s3_region='us-east-1', s3_bucket='test-bucket', s3_access_key='ak', s3_secret_key='sk', s3_path_style=true WHERE id=$2`,
+				fakeS3.URL, userID,
+			); err != nil {
+				t.Fatalf("configure S3 in DB: %v", err)
+			}
 
-	prevDB := GetS3Manager().db
-	GetS3Manager().SetDB(s.db)
-	GetS3Manager().RemoveClient(userID) // Simulate cold restart with no S3 client in RAM
-	t.Cleanup(func() {
-		GetS3Manager().RemoveClient(userID)
-		GetS3Manager().SetDB(prevDB)
-		deleteCachedUserInfo(token)
-	})
+			prevDB := GetS3Manager().db
+			GetS3Manager().SetDB(s.db)
+			GetS3Manager().RemoveClient(userID) // Simulate cold restart with no S3 client in RAM
+			t.Cleanup(func() {
+				GetS3Manager().RemoveClient(userID)
+				GetS3Manager().SetDB(prevDB)
+				deleteCachedUserInfo(token)
+			})
 
-	req := mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/admin/users/"+userID+"/full", nil), map[string]string{"id": userID})
-	rec := httptest.NewRecorder()
-	s.DeleteUserComplete()(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("DeleteUserComplete status = %d, want 200 (%s)", rec.Code, rec.Body.String())
-	}
-	if deleteCalls.Load() != 1 {
-		t.Fatalf("expected DeleteObjects to be called once on S3 after lazy load, got %d", deleteCalls.Load())
-	}
-	if _, _, ok := GetS3Manager().GetClient(userID); ok {
-		t.Fatal("DeleteUserComplete left S3 client and credentials in memory")
+			var data map[string]any
+			if tc.stdio {
+				result := executeRequest(t, s, newRequest("del", "admin.users.delete.preserve_devices", map[string]any{"userId": userID, "adminToken": "test-admin-token"}).toJSON(t))
+				data = assertJSONRPC20Success(t, result, "del").(map[string]any)
+				if data["devices_preserved"] != true {
+					t.Fatal("missing device preservation flag")
+				}
+			} else {
+				req := mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/admin/users/"+userID+"/full", nil), map[string]string{"id": userID})
+				rec := httptest.NewRecorder()
+				s.DeleteUserComplete()(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("DeleteUserComplete status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+				}
+				var body struct {
+					Data    map[string]any
+					Success bool
+					Details string
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || !body.Success {
+					t.Fatal("expected success")
+				}
+				if tc.partial && strings.Contains(body.Details, "completely") {
+					t.Error("response claims complete cleanup")
+				}
+				data = body.Data
+			}
+			warning, _ := data["warning"].(string)
+			if tc.partial != strings.Contains(warning, "S3") || strings.Contains(warning, "private-file") || strings.Contains(warning, "internal-provider") {
+				t.Errorf("unexpected cleanup warning %q", warning)
+			}
+			for _, query := range []string{"SELECT COUNT(*) FROM message_history WHERE user_id=$1", "SELECT COUNT(*) FROM users WHERE id=$1"} {
+				var n int
+				if err := s.db.Get(&n, query, userID); err != nil || n != 0 {
+					t.Errorf("cleanup left rows for %s: %d (%v)", query, n, err)
+				}
+			}
+			if deleteCalls.Load() != 1 {
+				t.Fatalf("expected DeleteObjects to be called once on S3 after lazy load, got %d", deleteCalls.Load())
+			}
+			if _, _, ok := GetS3Manager().GetClient(userID); ok {
+				t.Fatal("DeleteUserComplete left S3 client and credentials in memory")
+			}
+		})
 	}
 }
 
@@ -162,15 +218,16 @@ func TestGetUserParsesBarePhoneAndRejectsInvalidWith400(t *testing.T) {
 
 	s := &server{}
 
-	// Invalid phone must return 400 (not an empty 200 OK).
-	reqBad := httptest.NewRequest(http.MethodPost, "/user/info", strings.NewReader(`{"Phone":[""]}`))
-	reqBad = reqBad.WithContext(context.WithValue(reqBad.Context(), "userinfo", Values{m: map[string]string{"Id": userID}}))
-	recBad := httptest.NewRecorder()
-	s.GetUser()(recBad, reqBad)
-	if recBad.Code != http.StatusBadRequest {
-		t.Fatalf("GetUser(invalid phone) status = %d, want 400 (body=%q)", recBad.Code, recBad.Body.String())
+	for _, invalid := range []string{"", " ", "+", "abc", "++123", "123@", "@lid", "123@@s.whatsapp.net", "123@invalid", "abc@lid", "123:-1@lid", "123:65536@s.whatsapp.net"} {
+		payload, _ := json.Marshal(map[string][]string{"Phone": {"5511999999999", invalid}})
+		req := httptest.NewRequest(http.MethodPost, "/user/info", bytes.NewReader(payload))
+		req = req.WithContext(context.WithValue(req.Context(), "userinfo", Values{m: map[string]string{"Id": userID}}))
+		rec := httptest.NewRecorder()
+		s.GetUser()(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("Phone %q returned %d, want 400", invalid, rec.Code)
+		}
 	}
-
 	// Bare phone number must parse via parseJID and proceed to GetUserInfo (which returns 500 websocket not connected).
 	reqBare := httptest.NewRequest(http.MethodPost, "/user/info", strings.NewReader(`{"Phone":["5511999999999"]}`))
 	reqBare = reqBare.WithContext(context.WithValue(reqBare.Context(), "userinfo", Values{m: map[string]string{"Id": userID}}))
@@ -291,5 +348,47 @@ func TestStreamReplacedAndAccountReachoutTimelockEmitWebhooks(t *testing.T) {
 	}
 	if !got["StreamReplaced"] || !got["AccountReachoutTimelock"] {
 		t.Fatalf("unexpected webhook types: %v", got)
+	}
+}
+
+func TestDeleteMissingUserPreservesRelatedRows(t *testing.T) {
+	s := makeTestServer(t)
+	const id = "missing-user"
+	seedClientHistory(t, s, id, "missing-test-token", 50)
+	if err := s.saveMessageToHistory(id, "123@s.whatsapp.net", "123@s.whatsapp.net", "m1", "text", "hello", "", "", "{}", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("DELETE FROM users WHERE id=$1", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("INSERT INTO disappearing_chats(user_id,account_jid,chat_jid) VALUES ($1,'account','chat')", id); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.DeleteUser()(rec, mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/admin/users/"+id, nil), map[string]string{"id": id}))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("got %d, want 404", rec.Code)
+	}
+	for _, table := range []string{"message_history", "disappearing_chats"} {
+		var count int
+		if err := s.db.Get(&count, "SELECT COUNT(*) FROM "+table+" WHERE user_id=$1", id); err != nil || count != 1 {
+			t.Errorf("404 changed %s: count=%d, err=%v", table, count, err)
+		}
+	}
+}
+
+func TestParseUserInfoJIDPreservesExplicitIdentifiers(t *testing.T) {
+	for input, want := range map[string]types.JID{
+		"  +12345  ":             types.NewJID("12345", types.DefaultUserServer),
+		"12345":                  types.NewJID("12345", types.DefaultUserServer),
+		"12345@s.whatsapp.net":   types.NewJID("12345", types.DefaultUserServer),
+		"12345@lid":              types.NewJID("12345", types.HiddenUserServer),
+		"12345.1:7@lid":          {User: "12345", Server: types.HiddenUserServer, RawAgent: 1, Device: 7},
+		"12345:7@s.whatsapp.net": {User: "12345", Server: types.DefaultUserServer, Device: 7},
+		"12345@hosted.lid":       types.NewJID("12345", types.HostedLIDServer),
+	} {
+		if got, ok := parseUserInfoJID(input); !ok || got != want {
+			t.Errorf("parseUserInfoJID(%q) = %+v, %v, want %+v", input, got, ok, want)
+		}
 	}
 }

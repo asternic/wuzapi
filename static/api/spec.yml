@@ -311,7 +311,7 @@ paths:
       tags:
         - Admin
       summary: Delete a user from DB
-      description: Deletes a user by their ID.
+      description: Removes the user, disappearing-chat settings and cached credentials. Preserves message history, files and device credentials.
       security:
         - AdminAuth: []
       parameters:
@@ -329,12 +329,14 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"id":"6b927654cada7635a4586bf8fad260a3"},"details":"User deleted successfully","success":true}
+        404:
+          description: User not found. Related records are unchanged.
   /admin/users/{id}/full:
     delete:
       tags:
         - Admin
       summary: Delete a user from DB and S3, logout and disconnect from whatsapp and clear it up from memory
-      description: Stops the session, attempts remote logout, deletes safely identified credentials, and removes the user, history, memory state and local/S3 files. Ambiguous ownership returns 409 and retains the user and devices. File cleanup is best effort.
+      description: Stops the session, attempts remote logout, deletes safely identified credentials, and removes the user, history, memory state and local/S3 files. Ambiguous ownership returns 409 and retains the user and devices. File cleanup is best effort. If S3 cleanup fails, HTTP 200 includes data.warning.
       security:
         - AdminAuth: []
       parameters:
@@ -367,7 +369,7 @@ paths:
         Explicitly opts into preserving credentials. Stops the session without remote logout,
         removes the user and history atomically, and cleans up memory and local/S3 files.
         Never resolves, deletes or reassigns WhatsApp devices. Devices remain linked to the phone.
-        File cleanup is best effort. Orphaned credentials require separate cleanup.
+        File cleanup is best effort. If S3 cleanup fails, HTTP 200 includes data.warning. Orphaned credentials require separate cleanup.
         A previous failed full deletion is not required. No request body is needed.
         Stdio method admin.users.delete.preserve_devices accepts userId and adminToken.
       security:
@@ -1422,7 +1424,7 @@ paths:
       tags:
         - User
       summary: Gets information about users on WhatsApp
-      description: Gets extra information about users on WhatsApp
+      description: Accepts numbers with an optional leading plus sign and explicit user JIDs including LIDs. An invalid entry rejects the entire request before lookup.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1440,6 +1442,8 @@ paths:
             application/json:
               schema:
                 example: { "code": 200, "data": { "Users": { "5491155553935@s.whatsapp.net": { "Devices": [], "PictureID": "", "Status": "", "VerifiedName": null }, "5491155553934@s.whatsapp.net": { "Devices": [ "5491155553934.0:0@s.whatsapp.net", "5491155955934.0:6@s.whatsapp.net", ], "PictureID": "1582328807", "Status": "🇦🇷", "VerifiedName": null } } }, "success": true } 
+        400:
+          description: Missing or invalid Phone array or identifier.
   /user/check:
     post:
       tags:
@@ -4607,7 +4611,9 @@ definitions:
       - Phone
     properties:
       Phone:
-        type: object
+        type: array
+        items:
+          type: string
         example: ["5491155553934","5491155553935"]
   Checkavatar:
     type: object

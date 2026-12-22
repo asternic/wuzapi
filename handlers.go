@@ -3652,6 +3652,39 @@ func (s *server) CheckUser() http.HandlerFunc {
 	}
 }
 
+// parseJID accepts arbitrary bare strings. Validate the numeric components
+// before whatsmeow can truncate an agent or device to its wire size.
+func parseUserInfoJID(raw string) (types.JID, bool) {
+	value := strings.TrimSpace(raw)
+	local, server, explicit := strings.Cut(value, "@")
+	local = strings.TrimPrefix(local, "+")
+	if explicit {
+		switch server {
+		case types.DefaultUserServer, types.LegacyUserServer, types.HiddenUserServer, types.HostedServer, types.HostedLIDServer, types.BotServer, types.MessengerServer, types.InteropServer:
+		default:
+			return types.EmptyJID, false
+		}
+		var device, agent string
+		var hasDevice, hasAgent bool
+		local, device, hasDevice = strings.Cut(local, ":")
+		if hasDevice {
+			if _, err := strconv.ParseUint(device, 10, 16); err != nil {
+				return types.EmptyJID, false
+			}
+		}
+		local, agent, hasAgent = strings.Cut(local, ".")
+		if hasAgent {
+			if _, err := strconv.ParseUint(agent, 10, 8); err != nil {
+				return types.EmptyJID, false
+			}
+		}
+	}
+	if !asciiDigits(local) {
+		return types.EmptyJID, false
+	}
+	return parseJID(value)
+}
+
 // Gets user information
 func (s *server) GetUser() http.HandlerFunc {
 
@@ -3687,10 +3720,10 @@ func (s *server) GetUser() http.HandlerFunc {
 		}
 
 		var jids []types.JID
-		for _, arg := range t.Phone {
-			jid, ok := parseJID(strings.TrimSpace(arg))
+		for i, arg := range t.Phone {
+			jid, ok := parseUserInfoJID(arg)
 			if !ok {
-				s.Respond(w, r, http.StatusBadRequest, fmt.Errorf("could not parse Phone: %q", arg))
+				s.Respond(w, r, http.StatusBadRequest, fmt.Errorf("invalid Phone[%d]", i))
 				return
 			}
 			jids = append(jids, jid)
@@ -6329,57 +6362,21 @@ func (s *server) DeleteUser() http.HandlerFunc {
 		vars := mux.Vars(r)
 		userID := vars["id"]
 
-		// Delete the user and associated history/timers atomically from the database
-		tx, err := s.db.Beginx()
-		var result sql.Result
-		if err == nil {
-			defer tx.Rollback()
-			result, err = tx.Exec(tx.Rebind("DELETE FROM users WHERE id=?"), userID)
-			if err == nil {
-				_, err = tx.Exec(tx.Rebind("DELETE FROM message_history WHERE user_id=?"), userID)
-			}
-			if err == nil {
-				_, err = tx.Exec(tx.Rebind("DELETE FROM disappearing_chats WHERE user_id=?"), userID)
-			}
-			if err == nil {
-				err = tx.Commit()
-			}
-		}
-		if err != nil {
-			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
-				"code":    http.StatusInternalServerError,
-				"error":   "database error",
-				"success": false,
-			})
-			return
-		}
-
-		// Check if the user was deleted
-		rowsAffected, err := result.RowsAffected()
-		if err != nil {
-			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
-				"code":    http.StatusInternalServerError,
-				"error":   "Failed to verify deletion",
-				"success": false,
-			})
-			return
-		}
-		if rowsAffected == 0 {
+		// Only the explicit instance deletion routes remove message history.
+		err := s.deleteUserRecords(userID, false)
+		if errors.Is(err, sql.ErrNoRows) {
 			s.respondWithJSON(w, http.StatusNotFound, map[string]interface{}{
-				"code":    http.StatusNotFound,
-				"error":   "user not found",
-				"success": false,
+				"code": http.StatusNotFound, "error": "user not found", "success": false,
 				"details": fmt.Sprintf("No user found with ID: %s", userID),
 			})
 			return
 		}
-		s.historySavesMu.Lock()
-		for key := range s.historySaves {
-			if key.userID == userID {
-				delete(s.historySaves, key)
-			}
+		if err != nil {
+			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
+				"code": http.StatusInternalServerError, "error": "database error", "success": false,
+			})
+			return
 		}
-		s.historySavesMu.Unlock()
 		GetS3Manager().RemoveClient(userID)
 		invalidateCachedUserInfo(userID)
 		s.respondWithJSON(w, http.StatusOK, map[string]interface{}{
@@ -6492,17 +6489,21 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 		// 2. Query S3 config and ensure lazy S3 client is loaded BEFORE deleting the DB row
 		var s3Enabled bool
 		err = s.db.QueryRow("SELECT COALESCE(s3_enabled, false) FROM users WHERE id = $1", id).Scan(&s3Enabled)
+		s3Incomplete := err != nil
 		if err != nil {
 			log.Error().Err(err).Str("id", id).Msg("problem retrieving user s3 configuration")
-			// Continue anyway since we have the ID to delete local files
-		}
-		if s3Enabled {
-			GetS3Manager().EnsureClientFromDB(id)
+		} else if s3Enabled && !GetS3Manager().EnsureClientFromDB(id) {
+			s3Incomplete = true
+			log.Warn().Str("id", id).Msg("Could not initialize S3 cleanup")
 		}
 
 		// Delete the user and history atomically. History writers lock the same
 		// user row before inserting, so an in-flight batch cannot recreate rows.
 		err = s.deleteUserAndHistory(id)
+		if errors.Is(err, sql.ErrNoRows) {
+			s.respondAdminError(w, http.StatusNotFound, "user not found")
+			return
+		}
 		if err != nil {
 			s.respondWithJSON(w, http.StatusInternalServerError, map[string]interface{}{
 				"code":    http.StatusInternalServerError,
@@ -6532,11 +6533,12 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 		}
 
 		// 6. Remove files from S3 (if enabled)
-		if s3Enabled {
+		if s3Enabled && !s3Incomplete {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			errS3 := GetS3Manager().DeleteAllUserObjects(ctx, id)
 			if errS3 != nil {
+				s3Incomplete = true
 				log.Error().Err(errS3).Str("id", id).Msg("error removing user files from S3")
 			} else {
 				log.Info().Str("id", id).Msg("user files from S3 removed successfully")
@@ -6547,6 +6549,10 @@ func (s *server) deleteUserInstance(preserveDevices bool) http.HandlerFunc {
 
 		data := map[string]interface{}{"id": id, "name": uname, "jid": jid}
 		details := "user instance removed completely"
+		if s3Incomplete {
+			details = "user instance removed"
+			data["warning"] = "S3 cleanup could not be completed. Some files may remain."
+		}
 		if preserveDevices {
 			data["devices_preserved"] = true
 			details = "user instance removed; WhatsApp credentials preserved and devices remain linked to the phone"
