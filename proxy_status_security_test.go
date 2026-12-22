@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jmoiron/sqlx"
 )
 
 type blockingReadCloser struct {
@@ -134,4 +136,65 @@ func TestGetStatusMasksProxyCredentialsAndAvoidsCacheDrift(t *testing.T) {
 	if !resp.Data.ProxyConfig.Enabled || resp.Data.ProxyConfig.ProxyURL != wantMasked {
 		t.Fatalf("proxy_config = %+v, want enabled=true proxy_url=%q", resp.Data.ProxyConfig, wantMasked)
 	}
+}
+
+func TestSetProxyPreservesCredentialsAndPool(t *testing.T) {
+	const original = "socks5://fixture:test-only@192.0.2.1:1080"
+	const replacement = "http://fixture:new-test-only@192.0.2.2:8080"
+	historyDrivers(t, func(t *testing.T, db *sqlx.DB) {
+		if err := initializeSchema(db); err != nil {
+			t.Fatal(err)
+		}
+		s := &server{db: db}
+		for _, tc := range []struct {
+			name, current, pool, payload string
+			status                       int
+			wantURL, wantPool            string
+			wantWebhook                  bool
+		}{
+			{"explicit proxy", original, "", `{"enable":true,"webhook_use_proxy":false}`, 200, original, "", false},
+			{"pool proxy", original, "pool", `{"enable":true,"webhook_use_proxy":false}`, 200, original, "pool", false},
+			{"blank field", original, "pool", `{"enable":true,"proxy_url":""}`, 200, original, "pool", true},
+			{"status round trip", original, "pool", `{"enable":true,"proxy_url":"` + maskProxyURL(original) + `","webhook_use_proxy":false}`, 200, original, "pool", false},
+			{"stale mask", original, "pool", `{"enable":true,"proxy_url":"` + maskProxyURL(replacement) + `"}`, 400, original, "pool", true},
+			{"no current proxy", "", "", `{"enable":true,"webhook_use_proxy":false}`, 400, "", "", true},
+			{"replace proxy", original, "pool", `{"enable":true,"proxy_url":"` + replacement + `"}`, 200, replacement, "", true},
+			{"missing enable", original, "pool", `{"webhook_use_proxy":false}`, 400, original, "pool", true},
+			{"no credentials", "", "", `{"enable":true,"proxy_url":"http://192.0.2.3:8080"}`, 200, "http://192.0.2.3:8080", "", true},
+			{"disable proxy", original, "pool", `{"enable":false}`, 200, "", "", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Cleanup(func() { db.MustExec("DELETE FROM users"); db.MustExec("DELETE FROM proxy_pool") })
+				const id = "proxy-settings-fixture"
+				const token = "token-" + id
+				t.Cleanup(func() { deleteCachedUserInfo(token) })
+				insertPoolTestUser(t, s, id, tc.current)
+				if tc.pool != "" {
+					insertPoolTestEntry(t, s, tc.pool, tc.current, 2, true)
+					s.db.MustExec("UPDATE users SET proxy_pool_id=$1 WHERE id=$2", tc.pool, id)
+				}
+				s.db.MustExec("UPDATE users SET webhook_use_proxy=true WHERE id=$1", id)
+				info := Values{m: map[string]string{"Id": id, "Token": token, "Proxy": "stale"}}
+				req := httptest.NewRequest(http.MethodPost, "/session/proxy", strings.NewReader(tc.payload))
+				rec := httptest.NewRecorder()
+				s.SetProxy()(rec, req.WithContext(context.WithValue(req.Context(), "userinfo", info)))
+				if rec.Code != tc.status {
+					t.Errorf("status %d, want %d", rec.Code, tc.status)
+				}
+				if strings.Contains(rec.Body.String(), "test-only") {
+					t.Error("response exposed a proxy password")
+				}
+				if proxy, pool := userPoolState(t, s, id); proxy != tc.wantURL || pool != tc.wantPool {
+					t.Errorf("proxy matches=%t, pool=%q, want pool=%q", proxy == tc.wantURL, pool, tc.wantPool)
+				}
+				var webhook bool
+				if err := s.db.Get(&webhook, "SELECT webhook_use_proxy FROM users WHERE id=$1", id); err != nil {
+					t.Fatal(err)
+				}
+				if webhook != tc.wantWebhook {
+					t.Errorf("webhook_use_proxy=%t, want %t", webhook, tc.wantWebhook)
+				}
+			})
+		}
+	})
 }

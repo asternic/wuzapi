@@ -13,6 +13,7 @@ import (
 	"image"
 	"image/jpeg"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -6678,7 +6679,7 @@ func (s *server) SetHistory() http.HandlerFunc {
 func (s *server) SetProxy() http.HandlerFunc {
 	type proxyStruct struct {
 		ProxyURL        string `json:"proxy_url"` // Format: "socks5://user:pass@host:port" or "http://host:port"
-		Enable          bool   `json:"enable"`    // Whether to enable or disable proxy
+		Enable          *bool  `json:"enable"`    // Whether to enable or disable proxy
 		WebhookUseProxy *bool  `json:"webhook_use_proxy,omitempty"`
 	}
 
@@ -6688,81 +6689,80 @@ func (s *server) SetProxy() http.HandlerFunc {
 		decoder := json.NewDecoder(r.Body)
 		var t proxyStruct
 		err := decoder.Decode(&t)
-		if err != nil {
+		if err != nil || t.Enable == nil {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("could not decode payload"))
 			return
 		}
 
-		// Validate proxy URL before acquiring global proxyPoolMu.
-		if t.Enable {
+		// Older dashboards submit the masked URL from /session/status.
+		// Never store the redaction marker as a replacement password.
+		masked := false
+		if *t.Enable && t.ProxyURL != "" {
 			if err := validateProxyURL(t.ProxyURL); err != nil {
 				s.Respond(w, r, http.StatusBadRequest, err)
 				return
 			}
+			parsed, _ := url.Parse(t.ProxyURL)
+			password, _ := parsed.User.Password()
+			masked = password == "xxxxx"
 		}
 
-		// Check if client exists and is connected
-		proxyPoolMu.Lock()
-		defer proxyPoolMu.Unlock()
-		if sessionActive(txtid) {
-			s.Respond(w, r, http.StatusBadRequest, errSessionActive)
-			return
-		}
-
-		// If enable is false, remove proxy configuration
-		if !t.Enable {
-			webhookUseProxy := resolveWebhookUseProxy(t.WebhookUseProxy)
-			if t.WebhookUseProxy == nil {
-				// Preserve existing per-user setting; global default on failure.
-				s.db.QueryRow("SELECT COALESCE(webhook_use_proxy, true) FROM users WHERE id = $1", txtid).Scan(&webhookUseProxy)
-			}
-			_, err = s.db.Exec(
-				"UPDATE users SET proxy_url = '', proxy_pool_id = NULL, webhook_use_proxy = $1 WHERE id = $2",
-				webhookUseProxy,
-				txtid,
-			)
-			if err != nil {
-				s.Respond(w, r, http.StatusInternalServerError, errors.New("failed to remove proxy configuration"))
-				return
+		token := r.Context().Value("userinfo").(Values).Get("Token")
+		var savedURL string
+		var webhookUseProxy bool
+		err = func() error {
+			var err error
+			proxyPoolMu.Lock()
+			defer proxyPoolMu.Unlock()
+			if sessionActive(txtid) {
+				return errSessionActive
 			}
 
-			token := r.Context().Value("userinfo").(Values).Get("Token")
-			updateCachedUserInfo(token, map[string]string{"Proxy": ""})
-
-			response := map[string]interface{}{"Details": "Proxy disabled successfully"}
-			responseJson, err := json.Marshal(response)
-			if err != nil {
-				s.Respond(w, r, http.StatusInternalServerError, err)
+			if *t.Enable && (t.ProxyURL == "" || masked) {
+				// Only change webhook routing. Do not rewrite credentials or
+				// detach this user from the pool, even on a concurrent rotation.
+				var current string
+				if err := s.db.Get(&current, "SELECT COALESCE(proxy_url, '') FROM users WHERE id=$1", txtid); err != nil {
+					return err
+				}
+				if current == "" || (masked && t.ProxyURL != maskProxyURL(current)) {
+					return sql.ErrNoRows
+				}
+				err = s.db.QueryRow(`UPDATE users SET webhook_use_proxy = COALESCE($1, webhook_use_proxy, true)
+                    WHERE id = $2 AND proxy_url = $3 RETURNING proxy_url, webhook_use_proxy`,
+					t.WebhookUseProxy, txtid, current).Scan(&savedURL, &webhookUseProxy)
 			} else {
-				s.Respond(w, r, http.StatusOK, string(responseJson))
+				if !*t.Enable {
+					t.ProxyURL = ""
+				}
+				err = s.db.QueryRow(`UPDATE users SET proxy_url = $1, proxy_pool_id = NULL,
+                    webhook_use_proxy = COALESCE($2, webhook_use_proxy, true)
+                    WHERE id = $3 RETURNING proxy_url, webhook_use_proxy`,
+					t.ProxyURL, t.WebhookUseProxy, txtid).Scan(&savedURL, &webhookUseProxy)
 			}
+			if err == nil {
+				updateCachedUserInfo(token, map[string]string{"Proxy": savedURL})
+			}
+			return err
+		}()
+		if errors.Is(err, errSessionActive) {
+			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
-
-		// Store proxy configuration in database
-		webhookUseProxy := resolveWebhookUseProxy(t.WebhookUseProxy)
-		if t.WebhookUseProxy == nil {
-			// Preserve existing per-user setting; global default on failure.
-			s.db.QueryRow("SELECT COALESCE(webhook_use_proxy, true) FROM users WHERE id = $1", txtid).Scan(&webhookUseProxy)
+		if errors.Is(err, sql.ErrNoRows) {
+			s.Respond(w, r, http.StatusBadRequest, errors.New("reload settings or provide a new proxy_url because the proxy is missing or changed"))
+			return
 		}
-		_, err = s.db.Exec(
-			"UPDATE users SET proxy_url = $1, proxy_pool_id = NULL, webhook_use_proxy = $2 WHERE id = $3",
-			t.ProxyURL,
-			webhookUseProxy,
-			txtid,
-		)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("failed to save proxy configuration"))
 			return
 		}
 
-		token := r.Context().Value("userinfo").(Values).Get("Token")
-		updateCachedUserInfo(token, map[string]string{"Proxy": t.ProxyURL})
-
-		response := map[string]interface{}{
-			"Details":           "Proxy configured successfully",
-			"ProxyURL":          t.ProxyURL,
-			"webhook_use_proxy": webhookUseProxy,
+		response := map[string]interface{}{"Details": "Proxy disabled successfully"}
+		if *t.Enable {
+			response["Details"] = "Proxy configured successfully"
+			response["ProxyURL"] = maskProxyURL(savedURL)
+			response["webhook_use_proxy"] = webhookUseProxy
 		}
 		responseJson, err := json.Marshal(response)
 		if err != nil {

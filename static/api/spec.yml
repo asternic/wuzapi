@@ -1018,7 +1018,9 @@ paths:
       summary: Set Proxy Configuration
       description: |
         Sets or disables the proxy configuration for the user.
-        Provide a JSON payload with "proxy_url" (e.g. "http://host:port" or "socks5://user:pass@host:port") and "enable" (boolean).
+        Disconnect first. With enable=true, omit proxy_url to keep the current credentials and pool assignment.
+        A new URL replaces the proxy. With enable=false the proxy and pool assignment are cleared.
+        Passwords in responses are masked as xxxxx. A stale masked URL is rejected.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1039,7 +1041,6 @@ paths:
                   description: Whether webhook deliveries use the configured proxy. When omitted, the existing per-user value is preserved.
                   example: true
               required:
-                - proxy_url
                 - enable
       responses:
         "200":
@@ -1054,7 +1055,7 @@ paths:
                     example: Proxy configured successfully
                   ProxyURL:
                     type: string
-                    example: socks5://user:pass@host:port
+                    example: socks5://user:xxxxx@host:1080
                   webhook_use_proxy:
                     type: boolean
                     example: true
