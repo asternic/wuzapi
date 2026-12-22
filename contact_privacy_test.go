@@ -209,3 +209,39 @@ func TestPairingReappliesContactPrivacyAfterTheDeviceIsSaved(t *testing.T) {
 		}
 	})
 }
+
+func TestContactPrivacyConcurrentReadDuringDeviceSave(t *testing.T) {
+	historyDrivers(t, func(t *testing.T, db *sqlx.DB) {
+		deviceTestServer(t, db)
+		device := savedTestDevice(t, "15551234567:95@s.whatsapp.net")
+		applyContactPrivacy(device, true)
+		ctx := context.Background()
+
+		// After pairing, whatsmeow can save a profile update while another
+		// goroutine reads contacts. Under -race even rewriting the same
+		// discard store is an unsafe write to the shared interface.
+		started := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			close(started)
+			for i := 0; i < 1000; i++ {
+				if _, err := device.Contacts.GetAllContacts(ctx); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}()
+		<-started
+		saveErr := device.Save(ctx)
+		if err := <-done; err != nil {
+			t.Errorf("read contacts: %v", err)
+		}
+		if saveErr != nil {
+			t.Fatalf("save paired device: %v", saveErr)
+		}
+		if _, ok := device.Contacts.(discardContactStore); !ok {
+			t.Fatalf("contacts store after repeated save is %T", device.Contacts)
+		}
+	})
+}

@@ -30,7 +30,10 @@ func applyContactPrivacy(device *store.Device, skip bool) {
 	if !skip || device == nil {
 		return
 	}
-	device.Contacts = discardContactStore{}
+	// Later saves may run concurrently with contact readers.
+	if _, already := device.Contacts.(discardContactStore); !already {
+		device.Contacts = discardContactStore{}
+	}
 	if device.ChatSettings != nil {
 		if _, already := device.ChatSettings.(discardChatSettingsStore); !already {
 			device.ChatSettings = discardChatSettingsStore{ChatSettingsStore: device.ChatSettings}
