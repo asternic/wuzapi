@@ -22,17 +22,38 @@ func contactStoreSkipped() bool {
 // The WASA root secret is still delegated to the original store because it is
 // protocol state, not user data.
 //
-// It must run again on PairSuccess: the first save of a newly paired device
-// replaces every store with the SQL store, and app state sync starts on the
-// reconnect that follows.
+// It wraps device.Container so the first Save of a newly paired device
+// re-applies the privacy stores synchronously before PutDevice returns,
+// closing the race between pair-device-sign/stream:error 515 reconnect and
+// PairSuccess event dispatch.
 func applyContactPrivacy(device *store.Device, skip bool) {
 	if !skip || device == nil {
 		return
 	}
-	device.Contacts = discardContactStore{}
-	if device.ChatSettings != nil {
-		device.ChatSettings = discardChatSettingsStore{ChatSettingsStore: device.ChatSettings}
+	// Later saves may run concurrently with contact readers.
+	if _, already := device.Contacts.(discardContactStore); !already {
+		device.Contacts = discardContactStore{}
 	}
+	if device.ChatSettings != nil {
+		if _, already := device.ChatSettings.(discardChatSettingsStore); !already {
+			device.ChatSettings = discardChatSettingsStore{ChatSettingsStore: device.ChatSettings}
+		}
+	}
+	if device.Container != nil {
+		if _, already := device.Container.(privacyDeviceContainer); !already {
+			device.Container = privacyDeviceContainer{DeviceContainer: device.Container}
+		}
+	}
+}
+
+type privacyDeviceContainer struct {
+	store.DeviceContainer
+}
+
+func (c privacyDeviceContainer) PutDevice(ctx context.Context, device *store.Device) error {
+	err := c.DeviceContainer.PutDevice(ctx, device)
+	applyContactPrivacy(device, true)
+	return err
 }
 
 type discardContactStore struct{}

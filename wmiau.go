@@ -729,7 +729,7 @@ func (s *server) startClient(userID string, textjid string, token string, kill c
 	var proxyURL string
 	webhookUseProxy := *globalWebhookUseProxy
 	err = s.db.QueryRow(
-		"SELECT proxy_url, COALESCE(webhook_use_proxy, true) FROM users WHERE id=$1",
+		"SELECT COALESCE(proxy_url, ''), COALESCE(webhook_use_proxy, true) FROM users WHERE id=$1",
 		userID,
 	).Scan(&proxyURL, &webhookUseProxy)
 	if err != nil && err != sql.ErrNoRows {
@@ -1024,7 +1024,6 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			}
 		}
 	case *events.PairSuccess:
-		applyContactPrivacy(mycli.WAClient.Store, contactStoreSkipped())
 		log.Info().Str("userid", mycli.userID).Str("ID", evt.ID.String()).Str("BusinessName", evt.BusinessName).Str("Platform", evt.Platform).Msg("QR Pair Success")
 		jidStr := evt.ID.ToNonAD().String()
 		if mycli.WAClient.Store != nil && mycli.WAClient.Store.ID != nil {

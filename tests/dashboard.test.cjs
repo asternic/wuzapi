@@ -55,3 +55,42 @@ test('stale business results cannot overwrite another account lookup',async()=>{
   finish({ok:true,json:async()=>({success:true,data:{Address:'Old account'}})});await pending;
   assert.equal(d.getElementById('businessProfileContainer').textContent,'');assert.equal(d.getElementById('businessProfileContainer').classList.contains('hidden'),true);
 });
+
+test('proxy form keeps the masked address out of webhook updates', async () => {
+  const {context: c, document: d} = setup();
+  const masked = 'socks5://fixture:xxxxx@192.0.2.1:1080';
+  const input = d.getElementById('proxyUrl');
+  input.value = 'stale';
+  c.$ = selector => {
+    const el = d.getElementById(selector.slice(1));
+    return {
+      val(value) { if (value === undefined) return el.value; el.value = value; return this; },
+      attr(name, value) { el[name] = value; },
+      prop(name, value) { el[name] = value; },
+      is() { return el.checked; },
+      addClass() {}, removeClass() {}, toggleClass() {}, checkbox() {}, modal() {}
+    };
+  };
+  c.showSuccess = () => {};
+  c.showError = message => assert.fail(message);
+  const posts = [];
+  c.fetch = async (url, options) => {
+    if (url.endsWith('/session/status')) {
+      return {ok: true, json: async () => ({code: 200, data: {
+        proxy_config: {enabled: true, proxy_url: masked, webhook_use_proxy: true}
+      }})};
+    }
+    assert.ok(url.endsWith('/session/proxy'));
+    posts.push(JSON.parse(options.body));
+    return {json: async () => ({success: true})};
+  };
+  await c.loadProxyConfig();
+  assert.equal(input.placeholder, masked);
+  assert.equal(input.value, '');
+  d.getElementById('proxyWebhookUseProxy').checked = false;
+  await c.saveProxyConfig();
+  assert.deepEqual(posts[0], {enable: true, webhook_use_proxy: false});
+  input.value = 'http://192.0.2.2:8080';
+  await c.saveProxyConfig();
+  assert.equal(posts[1].proxy_url, 'http://192.0.2.2:8080');
+});
