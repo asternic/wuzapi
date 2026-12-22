@@ -124,10 +124,10 @@ You can create a user with optional proxy and S3 storage configuration. All fiel
   - `bucket` (string): S3 bucket name.
   - `accessKey` (string): S3 access key.
   - `secretKey` (string): S3 secret key.
-  - `pathStyle` (boolean): Use path style addressing.
+  - `pathStyle` (boolean): Use path style addressing. Defaults to `true`.
   - `publicURL` (string): Public URL for accessing files.
-  - `mediaDelivery` (string): Media delivery type (`base64`, `s3`, or `both`).
-  - `retentionDays` (integer): Number of days to retain files.
+  - `mediaDelivery` (string): Media delivery type (`base64`, `s3`, or `both`). An omitted or empty value defaults to `base64`.
+  - `retentionDays` (integer): Defaults to 30 days. Set to `0` for no expiration.
 
 If you omit `proxyConfig` or `s3Config`, the user will be created without proxy or S3 integration, maintaining full backward compatibility.
 

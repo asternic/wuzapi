@@ -198,3 +198,121 @@ func TestNullableUserAndS3ColumnsSQLiteAndPostgres(t *testing.T) {
 		}
 	})
 }
+
+type deliverySettings struct {
+	PathStyle     bool   `json:"path_style" db:"s3_path_style"`
+	MediaDelivery string `json:"media_delivery" db:"media_delivery"`
+	RetentionDays int    `json:"retention_days" db:"s3_retention_days"`
+}
+
+func TestAddUserS3DefaultsPreserveExplicitValues(t *testing.T) {
+	s := makeTestServer(t)
+	defaults := deliverySettings{PathStyle: true, MediaDelivery: "base64", RetentionDays: 30}
+	for _, tc := range []struct {
+		name, config string
+		want         deliverySettings
+	}{
+		{"empty", `{}`, defaults},
+		{"null", `null`, defaults},
+		{"partial", `{"mediaDelivery":"both"}`, deliverySettings{PathStyle: true, MediaDelivery: "both", RetentionDays: 30}},
+		{"explicit", `{"pathStyle":false,"retentionDays":0,"mediaDelivery":"s3"}`, deliverySettings{PathStyle: false, MediaDelivery: "s3", RetentionDays: 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := "test-s3-settings-" + tc.name
+			t.Cleanup(func() { deleteCachedUserInfo(token) })
+			body := `{"name":"fixture","token":"` + token + `","s3Config":` + tc.config + `}`
+			rec := httptest.NewRecorder()
+			s.AddUser()(rec, httptest.NewRequest(http.MethodPost, "/admin/users", bytes.NewBufferString(body)))
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("AddUser returned %d", rec.Code)
+			}
+			var resp struct {
+				Data struct {
+					Config deliverySettings `json:"s3_config"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Data.Config != tc.want {
+				t.Errorf("response: got %+v, want %+v", resp.Data.Config, tc.want)
+			}
+			var saved deliverySettings
+			if err := s.db.Get(&saved, "SELECT s3_path_style,media_delivery,s3_retention_days FROM users WHERE token=$1", token); err != nil {
+				t.Fatal(err)
+			}
+			if saved != tc.want {
+				t.Errorf("database: got %+v, want %+v", saved, tc.want)
+			}
+		})
+	}
+}
+
+func TestS3SettingsConsistentAcrossEndpoints(t *testing.T) {
+	historyDrivers(t, func(t *testing.T, db *sqlx.DB) {
+		if err := initializeSchema(db); err != nil {
+			t.Fatal(err)
+		}
+		s := &server{db: db}
+		const token = "test-s3-endpoints"
+		t.Cleanup(func() { deleteCachedUserInfo(token) })
+		db.MustExec(db.Rebind("INSERT INTO users(id,name,token) VALUES ('fixture','fixture',?)"), token)
+		info, found, err := s.cachedUserInfo(context.Background(), token)
+		if err != nil || !found {
+			t.Fatalf("user lookup: found=%v err=%v", found, err)
+		}
+		defaults := deliverySettings{PathStyle: true, MediaDelivery: "base64", RetentionDays: 30}
+		for _, tc := range []struct {
+			name                      string
+			delivery, pathStyle, days any
+			want                      deliverySettings
+		}{
+			{"empty", "", nil, nil, defaults},
+			{"null", nil, nil, nil, defaults},
+			{"explicit", "both", false, 0, deliverySettings{MediaDelivery: "both"}},
+		} {
+			db.MustExec(db.Rebind("UPDATE users SET media_delivery=?,s3_path_style=?,s3_retention_days=? WHERE id='fixture'"), tc.delivery, tc.pathStyle, tc.days)
+			for path, handler := range map[string]http.HandlerFunc{"/session/status": s.GetStatus(), "/session/s3/config": s.GetS3Config(), "/admin/users": s.ListUsers()} {
+				t.Run(tc.name+path, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodGet, path, nil)
+					rec := httptest.NewRecorder()
+					handler(rec, req.WithContext(context.WithValue(req.Context(), "userinfo", info)))
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status %d", rec.Code)
+					}
+					var resp struct {
+						Data json.RawMessage `json:"data"`
+					}
+					if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+						t.Fatal(err)
+					}
+					var got deliverySettings
+					type user struct {
+						Config deliverySettings `json:"s3_config"`
+					}
+					switch path {
+					case "/session/s3/config":
+						if err := json.Unmarshal(resp.Data, &got); err != nil {
+							t.Fatal(err)
+						}
+					case "/session/status":
+						var u user
+						if err := json.Unmarshal(resp.Data, &u); err != nil {
+							t.Fatal(err)
+						}
+						got = u.Config
+					case "/admin/users":
+						var users []user
+						if err := json.Unmarshal(resp.Data, &users); err != nil || len(users) != 1 {
+							t.Fatalf("users=%d err=%v", len(users), err)
+						}
+						got = users[0].Config
+					}
+					if got != tc.want {
+						t.Errorf("got %+v, want %+v", got, tc.want)
+					}
+				})
+			}
+		}
+	})
+}
