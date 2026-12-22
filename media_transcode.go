@@ -8,7 +8,8 @@ package main
 // phones. When FFmpeg is available, /chat/send/audio and /chat/send/video now
 // convert such inputs, and voice notes get their duration and waveform so they
 // look like native recordings. Inputs that are already compatible are sent
-// untouched. Without FFmpeg (or when probing fails) the legacy behavior is kept.
+// untouched. Unavailable probes retain legacy behavior. Explicit format rejections
+// stop automatic conversion before upload.
 
 import (
 	"bytes"
@@ -43,9 +44,10 @@ type mediaProbe struct {
 }
 
 var (
-	probeOutgoingMedia     = ffprobeMedia
-	transcodeOutgoingMedia = ffmpegTranscode
-	voiceWaveform          = ffmpegWaveform
+	errUnsupportedMediaFormat = errors.New("unsupported media format for conversion")
+	probeOutgoingMedia        = ffprobeMedia
+	transcodeOutgoingMedia    = ffmpegTranscode
+	voiceWaveform             = ffmpegWaveform
 )
 
 // All outgoing media subprocesses share the media capacity and shutdown context.
@@ -93,6 +95,11 @@ func ffprobeMedia(ctx context.Context, path string) (mediaProbe, error) {
 	var diagnostics cappedMediaLog
 	cmd.Stderr = &diagnostics
 	if err := cmd.Run(); err != nil {
+		// ffprobe uses the same exit code for disallowed formats and unreadable input.
+		// Keep the diagnostic private and match the configured list explicitly.
+		if strings.Contains(diagnostics.String(), "Format not on whitelist '"+transcodeDemuxers+"'") {
+			return mediaProbe{}, errUnsupportedMediaFormat
+		}
 		return mediaProbe{}, fmt.Errorf("ffprobe: %w", err)
 	}
 	var raw struct {
@@ -164,6 +171,9 @@ func roundSeconds(d float64) uint32 {
 func nonNegativeUint32(n int) uint32 {
 	if n <= 0 {
 		return 0
+	}
+	if uint64(n) > math.MaxUint32 {
+		return math.MaxUint32
 	}
 	return uint32(n)
 }
@@ -295,10 +305,13 @@ type preparedAudio struct {
 
 // prepareOutgoingAudio converts audio WhatsApp would not play and fills in the
 // duration and, for voice notes, the waveform. Errors mean the input could not
-// be converted; probe failures fall back to the legacy behavior (zero value).
+// be converted; other probe failures retain the legacy fallback.
 func prepareOutgoingAudio(ctx context.Context, media *mediaFile, ptt, convert bool) (preparedAudio, error) {
 	probe, err := probeOutgoingMedia(ctx, media.Path)
 	if err != nil {
+		if convert && errors.Is(err, errUnsupportedMediaFormat) {
+			return preparedAudio{}, errUnsupportedMediaFormat
+		}
 		return preparedAudio{}, nil
 	}
 	result := preparedAudio{Seconds: roundSeconds(probe.Duration)}
@@ -338,6 +351,9 @@ type preparedVideo struct {
 func prepareOutgoingVideo(ctx context.Context, media *mediaFile, convert bool) (preparedVideo, error) {
 	probe, err := probeOutgoingMedia(ctx, media.Path)
 	if err != nil {
+		if convert && errors.Is(err, errUnsupportedMediaFormat) {
+			return preparedVideo{}, errUnsupportedMediaFormat
+		}
 		return preparedVideo{}, nil
 	}
 	result := preparedVideo{Seconds: roundSeconds(probe.Duration), Width: nonNegativeUint32(probe.Width), Height: nonNegativeUint32(probe.Height)}

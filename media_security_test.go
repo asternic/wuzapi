@@ -2,14 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func assertFFmpegWhitelistArgs(t *testing.T, name string, args []string, wantFormat string, requireNoStdin bool) {
@@ -59,6 +64,12 @@ func TestRoundSecondsClampsOverflow(t *testing.T) {
 	}
 	if got := roundSeconds(0.4); got != 1 {
 		t.Fatalf("roundSeconds(0.4) = %d, want 1", got)
+	}
+	if strconv.IntSize == 64 {
+		tooLarge := int64(math.MaxUint32) + 1
+		if got := nonNegativeUint32(int(tooLarge)); got != math.MaxUint32 {
+			t.Fatalf("overflowing dimension = %d, want MaxUint32", got)
+		}
 	}
 	if got := nonNegativeUint32(-10); got != 0 {
 		t.Fatalf("nonNegativeUint32(-10) = %d, want 0", got)
@@ -120,22 +131,73 @@ func TestProcessStickerFileCancelledContextDoesNotLeakPermit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getMediaStore: %v", err)
 	}
-	input, out, err := store.create("c.png", "image/png")
-	if err != nil {
-		t.Fatalf("store.create: %v", err)
+	// Run a stand-in that signals only after processStickerFile has acquired capacity.
+	dir := t.TempDir()
+	started := filepath.Join(dir, "started")
+	t.Setenv("STICKER_STARTED", started)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := `#!/bin/sh
+: > "$STICKER_STARTED"
+exec sleep 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "ffmpeg"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
 	}
-	out.Close()
-	defer input.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
+	input := testMedia(t, []byte("fixture"))
+	before := len(store.capacity)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		result, err := processStickerFile(ctx, input, "image/png", "", "", "", nil)
+		if result != nil && result != input {
+			result.Close()
+		}
+		done <- err
+	}()
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("sticker conversion exited before starting: %v", err)
+		case <-ctx.Done():
+			t.Fatal("sticker conversion did not start")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if got := len(store.capacity); got != before+1 {
+		t.Errorf("occupied permits during conversion = %d, want %d", got, before+1)
+	}
 	cancel()
-	if _, err := processStickerFile(ctx, input, "image/png", "", "", "", nil); err == nil {
-		t.Fatal("expected error for cancelled context")
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cancelled conversion succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("conversion did not stop after cancellation")
 	}
-	// Verify media semaphore permit was not leaked.
-	release, err := store.acquire(context.Background())
-	if err != nil {
-		t.Fatalf("store.acquire failed after cancelled sticker processing: %v", err)
+	if got := len(store.capacity); got != before {
+		t.Fatalf("occupied permits after cancellation = %d, want %d", got, before)
 	}
-	release()
+}
+
+func TestConversionRejectsDisallowedFormat(t *testing.T) {
+	requireFFmpeg(t)
+	flv := generated(t, "clip.flv", "-f", "lavfi", "-i", "color=red:s=64x64:d=1", "-c:v", "flv", "-f", "flv")
+	ctx := context.Background()
+	for _, convert := range []bool{true, false} {
+		var want error
+		if convert {
+			want = errUnsupportedMediaFormat
+		}
+		if _, err := prepareOutgoingVideo(ctx, flv, convert); !errors.Is(err, want) {
+			t.Errorf("video convert=%v: got %v, want %v", convert, err, want)
+		}
+		if _, err := prepareOutgoingAudio(ctx, flv, true, convert); !errors.Is(err, want) {
+			t.Errorf("audio convert=%v: got %v, want %v", convert, err, want)
+		}
+	}
 }
