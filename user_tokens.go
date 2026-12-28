@@ -4,12 +4,47 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/lib/pq"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
+
+const maxUserTokenBytes = 1024
+const invalidTokenMessage = "token must be valid UTF-8 without NUL and at most 1024 bytes"
+
+func validTokenFormat(token string) bool {
+	return len(token) <= maxUserTokenBytes && utf8.ValidString(token) && !strings.ContainsRune(token, '\x00')
+}
+
+// Only grandfather exceptional credentials present at startup. A match permits
+// normal authentication, never grants access or bypasses rotation/deletion.
+func (s *server) loadLegacyTokens() error {
+	query := `SELECT token FROM users WHERE octet_length(token) > $1`
+	if s.db.DriverName() == "sqlite" {
+		query = `SELECT token FROM users WHERE length(CAST(token AS BLOB)) > $1 OR instr(token, char(0)) > 0`
+	}
+	var tokens []string
+	if err := s.db.Select(&tokens, query, maxUserTokenBytes); err != nil {
+		return err
+	}
+	s.legacyTokens = make(map[string]struct{}, len(tokens))
+	for _, token := range tokens {
+		s.legacyTokens[token] = struct{}{}
+	}
+	return nil
+}
+
+func (s *server) acceptsUserToken(token string) bool {
+	if !validTokenFormat(token) {
+		if _, ok := s.legacyTokens[token]; !ok {
+			return false
+		}
+	}
+	return strings.TrimSpace(token) != ""
+}
 
 const uniqueUserTokensSQL = `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_token ON users(token)`
 

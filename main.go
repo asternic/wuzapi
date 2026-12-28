@@ -38,6 +38,7 @@ const (
 )
 
 type server struct {
+	legacyTokens       map[string]struct{}
 	messageSecretsOnce sync.Once
 	hasMessageSecrets  bool
 	db                 *sqlx.DB
@@ -600,6 +601,9 @@ func main() {
 		db:     db,
 		exPath: exPath,
 		mode:   serverMode,
+	}
+	if err := s.loadLegacyTokens(); err != nil {
+		log.Fatal().Err(err).Msg("Failed to check legacy user token lengths")
 	}
 	s.routes()
 

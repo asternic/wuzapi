@@ -126,6 +126,12 @@ var migrations = []Migration{
 		Name:  "add_disappearing_chats",
 		UpSQL: addDisappearingChatsSQL,
 	},
+	{
+		ID:   20,
+		Name: "binary_user_token_collation",
+		// PostgreSQL rebuilds idx_users_token with the column's new collation.
+		UpSQL: `ALTER TABLE users ALTER COLUMN token TYPE TEXT COLLATE "C"`,
+	},
 }
 
 // The same statement runs on PostgreSQL and SQLite. An expiration of 0 is a
@@ -609,7 +615,7 @@ func applyMigration(db *sqlx.DB, migration Migration) error {
 		} else {
 			_, err = tx.Exec(migration.UpSQL)
 		}
-	} else if migration.ID == 17 {
+	} else if migration.ID == 17 || migration.ID == 20 {
 		if db.DriverName() != "sqlite" {
 			_, err = tx.Exec(migration.UpSQL)
 		}

@@ -159,6 +159,19 @@ maintenance. Existing distinct tokens are preserved byte for byte. Authenticatio
 rejects empty and whitespace-only credentials, including legacy entries in cache.
 Concurrent user creation and token edits that collide return HTTP `409`.
 
+#### User token comparison upgrade
+
+Migration 20 sets PostgreSQL `users.token` to `COLLATE "C"` for bytewise
+comparison. PostgreSQL locks the table while rebuilding the unique index.
+Plan a maintenance window for large installations. SQLite keeps its existing
+binary comparison. Neither database requires token rotation or re-pairing.
+
+New and replacement user tokens must be valid UTF-8 without NUL and at most
+1024 bytes after trimming surrounding whitespace. Existing longer credentials
+and SQLite tokens containing NUL are recognized at startup and still require
+an exact match. Omit `token` when editing other settings. During a rolling
+upgrade, avoid creating oversized credentials through older instances.
+
 #### Optional Settings
 
 ```
