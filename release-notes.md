@@ -1,3 +1,32 @@
+## WuzAPI 1.1.3
+
+WuzAPI 1.1.3 adds session alerts, hardens PostgreSQL token lookups and fixes error 479 when sending lists.
+
+### Before upgrading
+
+- Back up the database. Migration 20 changes PostgreSQL user token comparisons to `COLLATE "C"` and rebuilds the unique index. Plan for a table lock on `users` during the rebuild. SQLite retains its binary comparison. (#483)
+- Existing credentials remain valid. New and replacement user tokens must be valid UTF-8 without NUL and at most 1024 bytes after trimming. No token rotation or device pairing is required for this upgrade.
+- If upgrading from before 1.1.2, [check for duplicate user tokens](https://github.com/asternic/wuzapi/blob/v1.1.3/README.md#user-token-uniqueness-upgrade) before starting the service.
+
+### Production webhooks
+
+- WuzAPI now forwards `AccountReachoutTimelock` and `StreamReplaced` to subscribers. Check `GET /webhook` and [add these alerts and LoggedOut](https://github.com/asternic/wuzapi/blob/v1.1.3/README.md#production-session-alerts) to your existing events. `All` includes them automatically. (#476, #485)
+- Pause outreach when WhatsApp reports an active restriction. WuzAPI logs the notification at WARN regardless of the subscription. Webhook delivery may occur after logout.
+
+### API and reliability
+
+- Fixed duplicate business nodes in `POST /chat/send/list` that caused WhatsApp error 479. (#482)
+- Added `GET /user/pn/{lid}` and `user.pn` for phone numbers previously observed by the requesting session. (#480)
+- Enable `WUZAPI_RESPECT_DISAPPEARING_MESSAGES=true` to apply known chat timers to outgoing messages. This feature is off by default. (#462, #463)
+- Fixed channel media uploads, constrained FFmpeg input handling and improved cleanup of S3 media. (#461, #464, #476)
+- Improved passkey events, session teardown, RabbitMQ reconnection, SQLite migration and shutdown handling. (#465, #471, #472, #474, #475)
+
+### Contributors
+
+Thanks to @CaputoDavide93, @ThiagoBauken, @asternic, @bernardoruz and @jonathanromeiro-master.
+
+[API reference](https://github.com/asternic/wuzapi/blob/v1.1.3/API.md) · [Full changelog](https://github.com/asternic/wuzapi/compare/v1.1.2...v1.1.3)
+
 ## WuzAPI 1.1.2
 
 WuzAPI 1.1.2 improves app state recovery, adds channel and community APIs, and expands message sending and webhook coverage.

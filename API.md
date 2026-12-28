@@ -297,6 +297,18 @@ curl -s -X POST -H 'Authorization: {{WUZAPI_ADMIN_TOKEN}}' http://localhost:8080
 
 ## Webhook
 
+For production sessions, keep the events you already use and add these alerts
+with [the webhook update example](README.md#production-session-alerts).
+`All` includes all three. Subscribing only to `Message` excludes them.
+
+* `AccountReachoutTimelock` reports a WhatsApp outreach restriction. The event
+  may include `enforcement_type`, `is_active` and `time_enforcement_ends`.
+  Pause outreach when active. Delivery before logout is not guaranteed.
+* `StreamReplaced` indicates another connection replaced this stream.
+  Check whether multiple instances are using the same session.
+* `LoggedOut` indicates the session ended. Stop automatic send retries and
+  check `GET /session/status` before reconnecting or pairing again.
+
 The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
 * Message
