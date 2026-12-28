@@ -393,6 +393,31 @@ WuzAPI tries to connect once during startup. If that attempt fails or the
 connection later drops, it retries in the background after 3 seconds, doubling
 the delay up to 60 seconds. Events missed during an outage are not replayed.
 
+### Production session alerts
+
+Starting with WuzAPI 1.1.3, subscribe to `AccountReachoutTimelock`, `StreamReplaced`
+and `LoggedOut` alongside your usual events. `All` already includes them.
+Upgrading preserves existing subscriptions, so a session subscribed only to
+`Message` will still receive only message events.
+
+1. Read `GET /webhook` and keep the current `data.webhook` URL and `data.subscribe` entries.
+2. Send `PUT /webhook` with that URL, `active` set to `true` and the complete list in
+   `events`. A nonempty list replaces the previous subscriptions. For example,
+   a session already receiving messages and read receipts could use this body.
+
+```json
+{
+  "webhook": "https://example.net/webhook",
+  "events": ["Message", "ReadReceipt", "AccountReachoutTimelock", "StreamReplaced", "LoggedOut"],
+  "active": true
+}
+```
+
+If you pass `Subscribe` to `POST /session/connect`, include the same events there.
+When WhatsApp reports an active reachout restriction, pause outreach and review
+the [event details](API.md#webhook). WuzAPI logs the notification at WARN even
+without a subscription. A logout may occur before the webhook reaches you.
+
 ### Webhook TLS verification
 
 By default, webhook deliveries do not verify the receiver's TLS certificate, so

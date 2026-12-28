@@ -104,7 +104,7 @@ var (
 
 var privateIPBlocks []*net.IPNet
 
-const version = "1.1.2"
+const version = "1.1.3"
 
 func parseAutomaticPresence(value string) (types.Presence, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
