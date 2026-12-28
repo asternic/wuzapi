@@ -29,6 +29,21 @@ func normalizeButtonEnvelope(value string) (string, error) {
 // Random fields are injected so offline fixtures can compare both encoders.
 // Production uses crypto/rand; these bytes are never logged or persisted here.
 func buildButtonEnvelope(im *waE2E.InteractiveMessage, mode, title string) (*waE2E.Message, []waBinary.Node, error) {
+	// Native flows use InteractiveMessage, so whatsmeow won't add <biz>.
+	if mode == "original" {
+		extraNodes := []waBinary.Node{{
+			Tag: "biz",
+			Content: []waBinary.Node{{
+				Tag:   "interactive",
+				Attrs: waBinary.Attrs{"type": "native_flow", "v": "1"},
+				Content: []waBinary.Node{{
+					Tag:   "native_flow",
+					Attrs: waBinary.Attrs{"v": "9", "name": "mixed"},
+				}},
+			}},
+		}}
+		return &waE2E.Message{InteractiveMessage: im}, extraNodes, nil
+	}
 	secret, decision := make([]byte, 32), make([]byte, 20)
 	if _, err := rand.Read(secret); err != nil {
 		return nil, nil, err
