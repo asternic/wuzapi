@@ -543,7 +543,7 @@
                     </thead>
                     <tbody>
                         <tr>
-                            <td class="required">webhook</td>
+                            <td class="required">webhookURL</td>
                             <td>string</td>
                             <td>Webhook URL that will receive the calls</td>
                         </tr>
@@ -552,17 +552,12 @@
                             <td>Array[string]</td>
                             <td>List of event types to subscribe to. See the "Available Event Types" section below for the complete list.</td>
                         </tr>
-                        <tr>
-                            <td>active</td>
-                            <td>boolean</td>
-                            <td>Defines whether the webhook is active or not. Default: true</td>
-                        </tr>
                     </tbody>
                 </table>
                 
                 <h4>Request Example:</h4>
                 <pre><code class="language-json">{
-  "webhook": "https://example.net/webhook",
+  "webhookURL": "https://example.net/webhook",
   "events": ["Message", "ReadReceipt"]
 }</code></pre>
                 
@@ -570,8 +565,7 @@
                 <pre><code class="language-json">{
   "code": 200,
   "data": {
-    "webhook": "https://example.net/webhook",
-    "events": ["Message", "ReadReceipt"]
+    "webhook": "https://example.net/webhook"
   },
   "success": true
 }</code></pre>
@@ -579,7 +573,7 @@
 
             <div class="endpoint">
                 <h3><span class="method put">PUT</span> <span class="path">/webhook</span></h3>
-                <p>Updates the webhook configuration. Can update only the URL, only the events, or both.</p>
+                <p>Read <code>GET /webhook</code> first. Keep the current URL and include every subscription you want to retain. A nonempty event list replaces the previous list.</p>
                 
                 <h4>Body Parameters:</h4>
                 <table class="api-table">
@@ -594,7 +588,7 @@
                         <tr>
                             <td>webhook</td>
                             <td>string</td>
-                            <td>New webhook URL (optional if only updating events)</td>
+                            <td>Webhook URL to use when active</td>
                         </tr>
                         <tr>
                             <td>events</td>
@@ -604,28 +598,19 @@
                         <tr>
                             <td>active</td>
                             <td>boolean</td>
-                            <td>Activate or deactivate the webhook</td>
+                            <td>Set to true to keep delivery enabled. False or omitted disables delivery.</td>
                         </tr>
                     </tbody>
                 </table>
                 
-                <h4>Request Examples:</h4>
-                <pre><code class="language-json">// Atualizar apenas eventos
-{
-  "events": ["Message", "Receipt", "GroupInfo"],
+                <h4>Production session alerts</h4>
+                <p>Add <code>AccountReachoutTimelock</code>, <code>StreamReplaced</code> and <code>LoggedOut</code> to your existing events. <code>All</code> already includes them. Use the same list if you supply <code>Subscribe</code> on connect.</p>
+                <pre><code class="language-json">{
+  "webhook": "https://example.net/webhook",
+  "events": ["Message", "ReadReceipt", "AccountReachoutTimelock", "StreamReplaced", "LoggedOut"],
   "active": true
-}
-
-// Atualizar apenas URL
-{
-  "webhook": "https://novo-endpoint.com/webhook",
-  "active": true
-}
-
-// Desativar webhook
-{
-  "active": false
 }</code></pre>
+                <p>To change only the URL, send the new URL with <code>active</code> set to true and omit <code>events</code>. To disable delivery, send <code>{"active": false}</code>.</p>
             </div>
 
             <div class="endpoint">
@@ -675,7 +660,8 @@
                         <li><code>ClientOutdated</code> - Client outdated</li>
                         <li><code>TemporaryBan</code> - Temporary ban</li>
                         <li><code>StreamError</code> - Stream error</li>
-                        <li><code>StreamReplaced</code> - Stream replaced</li>
+                        <li><code>AccountReachoutTimelock</code> - Pause outreach when <code>is_active</code> is true. A logout may precede webhook delivery.</li>
+                        <li><code>StreamReplaced</code> - Another connection replaced this stream.</li>
                         <li><code>PairSuccess</code> - Pairing successful</li>
                         <li><code>PairError</code> - Pairing error</li>
                         <li><code>QR</code> - QR code generated</li>

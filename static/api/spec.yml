@@ -1145,6 +1145,9 @@ paths:
         * Presence
         * HistorySync
         * ChatPresence
+        * AccountReachoutTimelock (pause outreach when is_active is true)
+        * StreamReplaced (another connection replaced the stream)
+        * LoggedOut (session ended)
         * All (subscribes to all event types)
 
         Chat/contact change events marked FromFullSync are excluded. All includes
@@ -1195,6 +1198,9 @@ paths:
         * Presence
         * HistorySync
         * ChatPresence
+        * AccountReachoutTimelock (pause outreach when is_active is true)
+        * StreamReplaced (another connection replaced the stream)
+        * LoggedOut (session ended)
         * All (subscribes to all event types)
 
         Chat/contact change events marked FromFullSync are excluded. All includes
@@ -1216,7 +1222,7 @@ paths:
           content:
             application/json:
               schema:
-                example: { "code": 200, "data": { "WebhookURL": "https://example.net/webhook", "Events": ["Message", "ReadReceipt"] }, "success": true }
+                example: { "code": 200, "data": { "webhook": "https://example.net/webhook" }, "success": true }
     delete:
       tags:
         - Webhook
@@ -1264,6 +1270,9 @@ paths:
         * Presence
         * HistorySync
         * ChatPresence
+        * AccountReachoutTimelock (pause outreach when is_active is true)
+        * StreamReplaced (another connection replaced the stream)
+        * LoggedOut (session ended)
         * All (subscribes to all event types)
 
         Chat/contact change events marked FromFullSync are excluded. All includes
@@ -1285,7 +1294,7 @@ paths:
           content:
             application/json:
               schema:
-                example: { "code": 200, "data": { "WebhookURL": "https://example.net/webhook", "Events": ["Message", "ReadReceipt"], "active": true }, "success": true }
+                example: { "code": 200, "data": { "webhook": "https://example.net/webhook", "events": ["Message", "ReadReceipt"], "active": true }, "success": true }
   /session/connect:
     post:
       tags:
@@ -5174,10 +5183,9 @@ definitions:
   WebhookSet:
     type: object
     required:
-      - webhook
-      - events
+      - webhookURL
     properties:
-      webhook:
+      webhookURL:
         type: string
         description: The URL of the webhook
         example: "https://example.net/webhook"
@@ -5185,8 +5193,8 @@ definitions:
         type: array
         items:
           type: string
-        description: List of events to subscribe to
-        example: ["Message", "ReadReceipt"]
+        description: A nonempty list replaces subscriptions. For production, include the session alerts below or use All.
+        example: ["Message", "ReadReceipt", "AccountReachoutTimelock", "StreamReplaced", "LoggedOut"]
 
   WebhookUpdate:
     type: object
@@ -5199,11 +5207,11 @@ definitions:
         type: array
         items:
           type: string
-        description: List of events to subscribe to
-        example: ["Message", "ReadReceipt"]
-      Active:
+        description: A nonempty list replaces subscriptions. For production, include the session alerts below or use All.
+        example: ["Message", "ReadReceipt", "AccountReachoutTimelock", "StreamReplaced", "LoggedOut"]
+      active:
         type: boolean
-        description: Whether the webhook should be active or not
+        description: Set to true and supply the webhook URL to keep delivery enabled. Omitting active disables delivery.
         example: true
 
   GroupLeave:
