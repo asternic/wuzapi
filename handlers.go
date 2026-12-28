@@ -27,7 +27,6 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/vincent-petithory/dataurl"
 	"go.mau.fi/whatsmeow"
-	waBinary "go.mau.fi/whatsmeow/binary"
 
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -2454,27 +2453,10 @@ func (s *server) SendButtons() http.HandlerFunc {
 			interactiveMsg.Header.Title = proto.String(t.Title)
 		}
 
-		finalMsg := &waE2E.Message{InteractiveMessage: interactiveMsg}
-
-		// WhatsApp requires these business nodes to render interactive buttons.
-		extraNodes := []waBinary.Node{{
-			Tag: "biz",
-			Content: []waBinary.Node{{
-				Tag:   "interactive",
-				Attrs: waBinary.Attrs{"type": "native_flow", "v": "1"},
-				Content: []waBinary.Node{{
-					Tag:   "native_flow",
-					Attrs: waBinary.Attrs{"v": "9", "name": "mixed"},
-				}},
-			}},
-		}}
-
-		if envelope != "original" {
-			finalMsg, extraNodes, err = buildButtonEnvelope(interactiveMsg, envelope, t.Title)
-			if err != nil {
-				s.Respond(w, r, http.StatusInternalServerError, err)
-				return
-			}
+		finalMsg, extraNodes, err := buildButtonEnvelope(interactiveMsg, envelope, t.Title)
+		if err != nil {
+			s.Respond(w, r, http.StatusInternalServerError, err)
+			return
 		}
 
 		resp, err := sendMessageWithRecovery(txtid, client, context.Background(), recipient, finalMsg,
@@ -2503,6 +2485,16 @@ func (s *server) SendButtons() http.HandlerFunc {
 		})
 		s.Respond(w, r, http.StatusOK, string(responseJSON))
 	}
+}
+
+// whatsmeow unwraps DocumentWithCaptionMessage and adds the list's <biz>
+// node. Adding a second one via AdditionalNodes causes server error 479.
+func buildListEnvelope(list *waE2E.ListMessage, id string) (*waE2E.Message, whatsmeow.SendRequestExtra) {
+	return &waE2E.Message{
+		DocumentWithCaptionMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{ListMessage: list},
+		},
+	}, whatsmeow.SendRequestExtra{ID: id}
 }
 
 // SendList
@@ -2730,53 +2722,18 @@ func (s *server) SendList() http.HandlerFunc {
 			listMsg.ContextInfo.IsForwarded = proto.Bool(true)
 		}
 
-		// ── 6. Wrap in DocumentWithCaptionMessage > FutureProofMessage ───────
-		//
-		// WRONG (old):  ViewOnceMessage > FutureProofMessage > ListMessage
-		// CORRECT:      DocumentWithCaptionMessage > FutureProofMessage > ListMessage
-		//
-		// Without the correct wrapper the list message does not render on the
-		// recipient's device and arrives as plain text or is silently dropped.
+		// ── 6. Send the wrapped list ─────────────────────────────────────────
 
-		finalMsg := &waE2E.Message{
-			DocumentWithCaptionMessage: &waE2E.FutureProofMessage{
-				Message: &waE2E.Message{ListMessage: listMsg},
-			},
-		}
-
-		// ── 7. Extra binary nodes ────────────────────────────────────────────
-		//
-		// Lists require: biz > list(type="product_list", v="2")
-		// Without this node the WhatsApp server does not process the message
-		// as an interactive list.
-
-		extraNodes := []waBinary.Node{{
-			Tag: "biz",
-			Content: []waBinary.Node{{
-				Tag: "list",
-				Attrs: waBinary.Attrs{
-					"type": "product_list",
-					"v":    "2",
-				},
-			}},
-		}}
-
-		// ── 8. Send ──────────────────────────────────────────────────────────
-
+		finalMsg, extra := buildListEnvelope(listMsg, msgid)
 		resp, err := sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid),
-			context.Background(), recipient, finalMsg,
-			whatsmeow.SendRequestExtra{
-				ID:              msgid,
-				AdditionalNodes: &extraNodes,
-			},
-		)
+			context.Background(), recipient, finalMsg, extra)
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError,
 				fmt.Errorf("error sending message: %v", err))
 			return
 		}
 
-		// ── 9. History & events ──────────────────────────────────────────────
+		// ── 7. History & events ──────────────────────────────────────────────
 
 		historyStr := r.Context().Value("userinfo").(Values).Get("History")
 		historyLimit, _ := strconv.Atoi(historyStr)
@@ -2786,7 +2743,7 @@ func (s *server) SendList() http.HandlerFunc {
 		userID := r.Context().Value("userinfo").(Values).Get("Id")
 		s.publishSentMessageEvent(token, userID, txtid, recipient, msgid, finalMsg, resp.Timestamp)
 
-		// ── 10. Response ─────────────────────────────────────────────────────
+		// ── 8. Response ─────────────────────────────────────────────────────
 
 		responseJSON, _ := json.Marshal(map[string]interface{}{
 			"Details":   "Sent",
