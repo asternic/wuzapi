@@ -799,6 +799,13 @@ or pass `-skipcontacts` to keep that data out of the database, for example to
 follow data minimization under privacy laws such as LGPD or GDPR. Direct and
 group messaging do not depend on the saved contact list.
 
+For status updates sent to `status@broadcast`, whatsmeow uses saved contacts
+unless the phone specifies an explicit "Only share with…" list. After a
+successful status send, WuzAPI checks the audience again and logs a warning
+if it finds only the sender. This extra lookup has a two-second timeout and
+does not confirm delivery. If you see the warning, check status privacy on
+the phone, contact sync and `WUZAPI_SKIP_CONTACTS`.
+
 Both supplied Docker Compose and Swarm configurations forward
 `WUZAPI_SKIP_CONTACTS` to the application container, defaulting to `false`.
 Set it in the deployment environment (or the Compose `.env` file) before
