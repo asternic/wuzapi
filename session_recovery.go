@@ -196,6 +196,11 @@ func sendMessageWithRecovery(userID string, client messageSender, ctx context.Co
 	applyDisappearing(userID, client, to, message)
 	response, err := client.SendMessage(ctx, to, message, extra...)
 	clientManager.requestSocketRecovery(userID, client, err)
+	if err == nil && to == types.StatusBroadcastJID && message.GetProtocolMessage() == nil && message.GetReactionMessage() == nil {
+		if wa, ok := client.(*whatsmeow.Client); ok {
+			checkStatusAudience(ctx, userID, wa.Store, wa.DangerousInternals().GetBroadcastListParticipants, log.Logger)
+		}
+	}
 	return response, err
 }
 
