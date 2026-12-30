@@ -59,7 +59,7 @@ func TestSentMessagePublishesRabbitOnce(t *testing.T) {
 			})
 
 			s.publishSentMessageEvent(token, userID, userID, types.NewJID("200", types.DefaultUserServer),
-				"sent-id", &waE2E.Message{Conversation: proto.String("hello")}, time.Unix(1700000000, 0))
+				"200", "sent-id", &waE2E.Message{Conversation: proto.String("hello")}, time.Unix(1700000000, 0))
 			select {
 			case event := <-rabbitEvents:
 				if event["type"] != "Message" {

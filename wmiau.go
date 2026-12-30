@@ -545,6 +545,12 @@ func parseJID(arg string) (types.JID, bool) {
 	if arg == "" {
 		return types.JID{}, false
 	}
+	if strings.Count(arg, "@") > 1 || strings.HasSuffix(arg, "@") || arg == "+" {
+		return types.EmptyJID, false
+	}
+	if strings.HasSuffix(arg, "@lid") {
+		return parseUserInfoJID(arg)
+	}
 	if arg[0] == '+' {
 		arg = arg[1:]
 	}

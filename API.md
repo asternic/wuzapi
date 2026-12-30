@@ -21,7 +21,7 @@ For message send endpoints using `Phone`, the field accepts a destination identi
 - A full LID JID, such as `987654321012345@lid`. Use the complete JID received in an event; a LID is not a telephone number and may have no known phone mapping.
 - A full group JID, such as `120363000000000000@g.us`, where the endpoint supports groups. Endpoint-specific restrictions still apply (for example, carousels only accept direct account destinations).
 
-Full JIDs retain their existing routing semantics. Bare numeric identifiers use the session's cached PN/LID mappings; unknown values retain the phone-number fallback. If a bare identifier matches both a PN and a LID, specify `@s.whatsapp.net` or `@lid` explicitly. Keep identifiers as JSON strings to preserve leading zeroes and large values.
+Full JIDs retain their existing routing semantics. Bare numeric identifiers use cached PN/LID mappings; unknown values retain the phone-number fallback. If a bare identifier matches both a PN and a LID, specify `@s.whatsapp.net` or `@lid` explicitly. Keep identifiers as JSON strings to preserve leading zeroes and large values.
 
 The current WuzAPI `Phone` field does not resolve literal usernames (such as `@alice`) or Cloud API BSUIDs (such as `US.13491208655302741918`) into WhatsApp Web destinations. This does not prevent replying to an account with a hidden phone number: use the full chat JID received through the linked WhatsApp session, including `@lid` when provided. Do not manufacture a JID by appending a server suffix to a username or BSUID; this API has no supported conversion for those values. If only a username or a Cloud API BSUID is available, a supported identifier-resolution mechanism or the corresponding Cloud API integration is needed. Malformed destinations are rejected by message destination validation; validation does not verify that an account exists or that a message was delivered.
 
@@ -32,6 +32,21 @@ The same rules apply to `params.Phone` for mapped stdio methods such as `chat.se
 ```
 
 For replies, preserve the full chat JID supplied by the incoming event instead of stripping its suffix or requiring a telephone number. A successful send response is not a delivery receipt; use delivery/read events to track delivery.
+
+### Using identifiers across endpoints
+
+Keep the full JID as a string. For example, reply to a direct message with `{"Phone":"456@lid","Body":"Hello"}`. For groups, use the group JID as the chat and the sender's full JID as the participant.
+
+| Operation | Identifier |
+| --- | --- |
+| Chat actions, receipts, history sync and unavailable message requests | Use the full chat JID. Phone digits remain supported for direct chats. Receipt fields `ChatPhone` and `SenderPhone` take precedence over `Chat` and `Sender`. |
+| Local history and pagination | Reuse the exact `chat_jid` from the index or conversation list. Different JIDs can have separate histories. |
+| Explicit mentions | With `MentionedJID: ["456@lid"]`, visible text `@456` addresses that LID once. A standalone numeric mention without an explicit JID keeps its phone behavior. |
+| `POST /user/block` and `POST /user/unblock` | Supply either `Phone` or `JID`. A LID works without a cached phone. The response `JID` identifies the requested account in the same namespace. |
+| `GET /user/lid/{jid}` or stdio `user.lid` with `params.jid` | A phone lookup returns `data.jid` and `data.lid` over HTTP. An explicit LID returns that LID in both fields without verifying account existence. A missing mapping returns 404, invalid input 400 and storage failures 500. |
+| `POST /user/check` and `POST /session/pairphone` | These operations require phone numbers. An explicit LID returns 400. For user information by LID use `POST /user/info`. |
+
+In API-generated send events, treat `Info.RecipientAlt` as optional. When sending to a LID, WuzAPI only includes a phone if the request supplied that number and its mapping matches the destination. An explicit LID never triggers a reverse lookup for this field.
 
 ## Admin Endpoints (User Management)
 
